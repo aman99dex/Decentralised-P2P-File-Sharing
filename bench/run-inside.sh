@@ -18,7 +18,6 @@ for n in a b r; do
   ip -n $n route add default dev eth0   # so that multicast has somewhere to go
 done
 on() { ip netns exec "$@"; }
-on r /p2p relay --listen 10.9.0.3:4001 2>/tmp/relay.log &
 on r croc relay >/tmp/crocrelay.log 2>&1 &
 on a /usr/sbin/sshd
 on a iperf3 -s -D >/dev/null
@@ -26,50 +25,55 @@ sleep 1
 
 now() { date +%s%N; }
 peak() { awk '/Maximum resident/{printf "%d", $6/1024}' "$1"; }
-check() { cmp -s /data/src/file "$1" || echo "CONTENT DIFFERS" >&2; }
+MAX=300 # seconds before a transfer counts as failed
+finish() { # start, end, received file: prints the result line, or nothing if the file is wrong
+  if cmp -s /data/src/file "$3"; then echo "$1 $2 $(peak /tmp/s.time) $(peak /tmp/r.time)"
+  else echo "FAILED:" >&2; tail -c 600 /tmp/s.log /tmp/s.err /tmp/r.log >&2; fi
+}
 
-# Each tool prints: MB/s, sender peak RSS (MB), receiver peak RSS (MB). The clock runs from
+# Each tool prints: start, end, sender peak RSS (MB), receiver peak RSS (MB). The clock runs from
 # starting the receiver to its exit, so connection setup counts and the sender's hashing,
 # done before it prints a code, does not (for p2p and croc alike).
 run_p2p() {
   rm -rf /data/dst; : >/tmp/s.log
-  on a /usr/bin/time -v -o /tmp/s.time /p2p send --relay 10.9.0.3:4001 "$@" /data/src/file >/tmp/s.log 2>/tmp/s.err &
+  # A relay of its own for each run: one relay allows 5 claims a minute per address.
+  on r /p2p relay --listen 10.9.0.3:4001 >/tmp/relay.log 2>&1 &
+  local relay=$!; until grep -q listening /tmp/relay.log; do sleep 0.1; done
+  on a /usr/bin/time -v -o /tmp/s.time timeout $MAX /p2p send --relay 10.9.0.3:4001 "$@" /data/src/file >/tmp/s.log 2>/tmp/s.err &
   local pid=$! code=""
-  while [ -z "$code" ]; do sleep 0.1; code=$(sed -n 's/^Code: //p' /tmp/s.log); done
+  while [ -z "$code" ] && kill -0 $pid 2>/dev/null; do sleep 0.1; code=$(sed -n 's/^Code: //p' /tmp/s.log); done
   local t0; t0=$(now)
-  P2P_CODE=$code on b /usr/bin/time -v -o /tmp/r.time /p2p receive --yes --relay 10.9.0.3:4001 "$@" --dest /data/dst >/tmp/r.log 2>&1
-  local t1; t1=$(now); wait $pid
-  check /data/dst/file; grep -q 'relay-only' <<<"$*" || grep -q '(direct' /tmp/r.log || echo "NOT DIRECT" >&2
-  echo "$t0 $t1 $(peak /tmp/s.time) $(peak /tmp/r.time)"
+  P2P_CODE=$code on b /usr/bin/time -v -o /tmp/r.time timeout $MAX /p2p receive --yes --relay 10.9.0.3:4001 "$@" --dest /data/dst >/tmp/r.log 2>&1 || kill $pid
+  local t1; t1=$(now); wait $pid; kill $relay; wait $relay 2>/dev/null
+  [ $# = 1 ] || grep -q '(direct' /tmp/r.log || echo "NOT DIRECT" >&2
+  finish $t0 $t1 /data/dst/file
 }
 run_croc() {
-  rm -rf /data/dst; mkdir -p /data/dst
+  rm -rf /data/dst; mkdir -p /data/dst; : >/tmp/s.log; : >/tmp/s.err
   export CROC_SECRET="1234-bench-code-$RANDOM"
-  on a /usr/bin/time -v -o /tmp/s.time croc --yes --relay 10.9.0.3:9009 send --code "$CROC_SECRET" /data/src/file >/tmp/s.log 2>&1 &
-  local pid=$!; for _ in $(seq 300); do grep -aq 'Code is\|croc' /tmp/s.log && break; sleep 0.1; done; sleep 1
+  on a /usr/bin/time -v -o /tmp/s.time timeout $MAX croc --yes --ignore-stdin --relay 10.9.0.3:9009 send /data/src/file >/tmp/s.log 2>&1 </dev/null &
+  local pid=$!; for _ in $(seq 300); do grep -aq 'Code is' /tmp/s.log && break; sleep 0.1; done; sleep 1
   local t0; t0=$(now)
-  (cd /data/dst && on b /usr/bin/time -v -o /tmp/r.time croc --yes --relay 10.9.0.3:9009 >/tmp/r.log 2>&1 </dev/null)
+  (cd /data/dst && on b /usr/bin/time -v -o /tmp/r.time timeout $MAX croc --yes --ignore-stdin --relay 10.9.0.3:9009 >/tmp/r.log 2>&1 </dev/null) || kill $pid
   local t1; t1=$(now); wait $pid
-  check /data/dst/file
-  echo "$t0 $t1 $(peak /tmp/s.time) $(peak /tmp/r.time)"
+  finish $t0 $t1 /data/dst/file
 }
 run_scp() {
-  rm -rf /data/dst; mkdir -p /data/dst
+  rm -rf /data/dst; mkdir -p /data/dst; : >/tmp/s.time; : >/tmp/s.log; : >/tmp/s.err
   local t0; t0=$(now)
-  on b /usr/bin/time -v -o /tmp/r.time scp -q -o StrictHostKeyChecking=no root@10.9.0.1:/data/src/file /data/dst/file 2>/tmp/scp.err
-  local t1; t1=$(now)
-  check /data/dst/file
-  echo "$t0 $t1 0 $(peak /tmp/r.time)"
+  on b /usr/bin/time -v -o /tmp/r.time timeout $MAX scp -q -o BatchMode=yes -o StrictHostKeyChecking=no root@10.9.0.1:/data/src/file /data/dst/file >/tmp/r.log 2>&1
+  finish $t0 "$(now)" /data/dst/file
 }
 
 row() { # name, command...
   local name=$1; shift
   local out=()
   for _ in $(seq "$RUNS"); do out+=("$("$@")"); done
-  printf '%s\n' "${out[@]}" | awk -v name="$name" -v mb="$MB" '
+  printf '%s\n' "${out[@]}" | grep . | awk -v name="$name" -v mb="$MB" '
     {s[NR] = mb / (($2 - $1) / 1e9); if ($3 > a) a = $3; if ($4 > b) b = $4}
-    END {n = asort_(s); med = s[int((n + 1) / 2)];
-         printf "| %s | %.0f MB/s | %.0f to %.0f | %s | %s |\n", name, med, s[1], s[n], a ? a " MB" : "n/a", b ? b " MB" : "n/a"}
+    END {if (!NR) {print "| " name " | failed | | | |"; exit}
+         n = asort_(s); med = s[int((n + 1) / 2)];
+         printf "| %s | %.1f MB/s | %.1f to %.1f | %s | %s |\n", name, med, s[1], s[n], a ? a " MB" : "n/a", b ? b " MB" : "n/a"}
     function asort_(x,  i, j, t) {for (i = 1; i <= NR; i++) for (j = i + 1; j <= NR; j++) if (x[j] < x[i]) {t = x[i]; x[i] = x[j]; x[j] = t}; return NR}'
 }
 
@@ -78,13 +82,13 @@ for link in $LINKS; do
   case $link in
   lan)   MB=1000; NET="";                                     WHAT="no limit, no added delay" ;;
   wan)   MB=200;  NET="delay 20ms rate 200mbit limit 10000";  WHAT="200 Mbit/s, 40 ms round trip" ;;
-  lossy) MB=200;  NET="delay 20ms rate 200mbit loss 1% limit 10000"; WHAT="200 Mbit/s, 40 ms round trip, 1% loss each way" ;;
+  lossy) MB=20;   NET="delay 20ms rate 200mbit loss 1% limit 10000"; WHAT="200 Mbit/s, 40 ms round trip, 1% loss each way" ;;
   esac
   for n in a b r; do
     ip netns exec $n tc qdisc del dev eth0 root 2>/dev/null
     [ -n "$NET" ] && { ip netns exec $n tc qdisc add dev eth0 root netem $NET || exit 1; }
   done
-  mkdir -p /data/src; head -c ${MB}000000 /dev/urandom >/data/src/file
+  rm -rf /data/dst; mkdir -p /data/src; head -c ${MB}000000 /dev/urandom >/data/src/file
   echo; echo "### $link: $WHAT, ${MB} MB of random data, median of $RUNS"
   echo; echo "| tool | throughput | range | sender peak memory | receiver peak memory |"; echo "|---|---|---|---|---|"
   row "p2p, direct" run_p2p
