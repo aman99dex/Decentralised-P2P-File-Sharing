@@ -15,6 +15,7 @@ import (
 
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/manifest"
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/qtls"
+	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/safepath"
 )
 
 // node is a QUIC transport on loopback, optionally serving shares.
@@ -85,7 +86,7 @@ func checkFiles(t *testing.T, dest string, want map[string][]byte) {
 		if err != nil || !bytes.Equal(got, data) {
 			t.Errorf("%s: wrong content (err=%v)", name, err)
 		}
-		if _, err := os.Stat(filepath.Join(dest, filepath.FromSlash(name)) + partSuffix); err == nil {
+		if _, err := os.Stat(filepath.Join(dest, filepath.FromSlash(name)) + safepath.PartSuffix); err == nil {
 			t.Errorf("%s: .part left behind", name)
 		}
 	}
@@ -175,10 +176,12 @@ func TestCorruptingSeederIsDroppedAndDownloadStillCompletes(t *testing.T) {
 		}
 		os.WriteFile(p, corrupted, 0o644)
 	}
-	evil := &Share{Link: sh.Link, Index: sh.Index, Leaves: sh.Leaves, aead: sh.aead, lay: sh.lay, idx: sh.idx,
-		path: func(i int) string {
-			return filepath.Join(filepath.Dir(badRoot), filepath.FromSlash(sh.Index.Files[i].Path))
-		}}
+	evil, err := WithPath(sh, func(i int) string {
+		return filepath.Join(filepath.Dir(badRoot), filepath.FromSlash(sh.Index.Files[i].Path))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	bad := newNode(t, true)
 	bad.srv.Add(evil)
 
@@ -200,7 +203,7 @@ func TestResumeSkipsChunksAlreadyOnDisk(t *testing.T) {
 	part := make([]byte, len(big))
 	copy(part[:3*plainChunk], big[:3*plainChunk]) // chunks 0-2 present
 	copy(part[5*plainChunk:6*plainChunk], rnd(plainChunk))
-	p := filepath.Join(dest, "share", "big.bin"+partSuffix)
+	p := filepath.Join(dest, "share", "big.bin"+safepath.PartSuffix)
 	os.MkdirAll(filepath.Dir(p), 0o755)
 	os.WriteFile(p, part, 0o644)
 

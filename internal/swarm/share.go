@@ -4,14 +4,15 @@
 // Content model. A share is one logical stream of fixed-size chunks: first the encrypted
 // index (names and sizes), then each file's chunks in index order. Every chunk is sealed with
 // ChaCha20-Poly1305 under a random per-share key, nonce = global chunk number. The Merkle
-// root covers the CIPHERTEXT, so anyone can verify a chunk without being able to read it, and
-// the link p2p:<root>.<key> carries both. Encryption is deterministic, so any peer holding the
+// root covers the CIPHERTEXT and the number of chunks, so anyone can verify a chunk without being
+// able to read it, and the link p2p:<root>.<key> carries both. Encryption is deterministic, so any peer holding the
 // plaintext (even a partial downloader) can re-encrypt any chunk it has to serve it.
 package swarm
 
 import (
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/json"
@@ -111,6 +112,16 @@ func (l layout) locate(g int) (file, idx int) {
 	return lo, g - l.start[lo]
 }
 
+// shareRoot is what the link carries. The Merkle root alone does not say how many leaves it has:
+// the level of nodes above the leaves hashes to the same root, so a hostile peer could pass that
+// off as the leaf list, and then no honest chunk would verify. (RFC 6962 signs the tree size
+// next to the root for the same reason.)
+func shareRoot(leaves []manifest.Hash) [32]byte {
+	b := binary.BigEndian.AppendUint64([]byte("p2p/1 share root"), uint64(len(leaves)))
+	mth := manifest.MTH(leaves)
+	return sha256.Sum256(append(b, mth[:]...))
+}
+
 func nonce(g int) []byte {
 	n := make([]byte, chacha20poly1305.NonceSize)
 	binary.BigEndian.PutUint64(n[4:], uint64(g))
@@ -183,16 +194,24 @@ func buildShare(idx Index, path func(i int) string) (*Share, error) {
 		return nil, err
 	}
 	s.lay = newLayout(len(s.idx), s.Index.Files)
+	if err := s.hash(); err != nil {
+		return nil, err
+	}
+	s.Link.Root = shareRoot(s.Leaves)
+	return s, nil
+}
+
+// hash seals every chunk to learn its leaf.
+func (s *Share) hash() error {
 	s.Leaves = make([]manifest.Hash, s.lay.total)
 	for g := range s.Leaves {
 		ct, err := s.sealed(g)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		s.Leaves[g] = manifest.LeafHash(ct)
 	}
-	s.Link.Root = manifest.MTH(s.Leaves)
-	return s, nil
+	return nil
 }
 
 // mark records that chunk g is now on disk and can be served.
@@ -225,12 +244,22 @@ func (s *Share) Bitmap() []byte {
 	return b
 }
 
-// Chunk returns the sealed (ciphertext) chunk g, re-encrypting from plaintext on disk.
+// Chunk returns the sealed (ciphertext) chunk g, re-encrypting from plaintext on disk. If the
+// file has changed since it was hashed, the result must not leave this function: it would be a
+// second plaintext under the same key and nonce, and whoever holds both ciphertexts learns the
+// XOR of the two versions without knowing the key.
 func (s *Share) Chunk(g int) ([]byte, error) {
 	if !s.Has(g) {
 		return nil, errors.New("chunk not available")
 	}
-	return s.sealed(g)
+	ct, err := s.sealed(g)
+	if err != nil {
+		return nil, err
+	}
+	if manifest.LeafHash(ct) != s.Leaves[g] {
+		return nil, errors.New("the file changed since it was shared")
+	}
+	return ct, nil
 }
 
 func (s *Share) sealed(g int) ([]byte, error) {
@@ -251,8 +280,10 @@ func (s *Share) sealed(g int) ([]byte, error) {
 	return s.aead.Seal(nil, nonce(g), buf, nil), nil
 }
 
-// WithPath returns a view of s that reads plaintext through path instead. Tests and the
-// simulation use it to model a seeder whose disk differs from what the share was built from.
-func WithPath(s *Share, path func(i int) string) *Share {
-	return &Share{Link: s.Link, Index: s.Index, Leaves: s.Leaves, aead: s.aead, lay: s.lay, idx: s.idx, path: path}
+// WithPath returns a share that claims to be s but was hashed from the plaintext behind path. Tests
+// and the simulation use it as a hostile seeder: its chunks pass its own check, so it serves
+// them, and they do not match the link.
+func WithPath(s *Share, path func(i int) string) (*Share, error) {
+	evil := &Share{Link: s.Link, Index: s.Index, aead: s.aead, lay: s.lay, idx: s.idx, path: path}
+	return evil, evil.hash()
 }

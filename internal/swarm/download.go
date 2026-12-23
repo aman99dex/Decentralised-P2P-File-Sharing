@@ -20,10 +20,9 @@ import (
 
 const (
 	pipelineDepth  = 16 // outstanding chunk requests per peer (16 × 256 KiB in flight)
-	endgameChunks  = 8  // when this few chunks remain, ask every peer for them
+	endgameDepth   = 2  // of those, how many may be repeats of requests other peers have not answered
 	pickSample     = 64 // eligible chunks examined per pick (approximate rarest-first)
 	maxTotalChunks = manifest.MaxTotalSize / plainChunk
-	partSuffix     = safepath.PartSuffix
 )
 
 // Options configure Download.
@@ -65,7 +64,9 @@ type dl struct {
 
 	mu       sync.Mutex
 	done     []bool
-	inflight []int
+	inflight []int // peers each chunk is currently requested from
+	asked    []int // when it was last requested, as a value of turn
+	turn     int
 	avail    []int
 	left     int
 	doneB    int64
@@ -181,13 +182,13 @@ func Download(ctx context.Context, tr *quic.Transport, link Link, providers [][]
 	}
 
 	// 3. Files on disk, and what we already have (resume by re-encrypting and re-hashing).
-	dest, err := safepath.OpenDest(o.Dest)
+	dest, err := safepath.OpenDest(o.Dest, idx.Name)
 	if err != nil {
 		return nil, err
 	}
 	defer dest.Close()
 	d := &dl{lay: lay, files: idx.Files, dest: dest, opt: o, total: total, fromPeer: map[string]int{},
-		done: make([]bool, lay.total), inflight: make([]int, lay.total), avail: make([]int, lay.total),
+		done: make([]bool, lay.total), inflight: make([]int, lay.total), asked: make([]int, lay.total), avail: make([]int, lay.total),
 		over: make(chan struct{}), open: map[int]*os.File{}}
 	defer d.closeFiles() //nolint:errcheck // the success path checks it below
 	d.share = &Share{Link: link, Index: idx, Leaves: leaves, aead: aead, lay: lay, have: make([]bool, lay.total),
@@ -196,7 +197,7 @@ func Download(ctx context.Context, tr *quic.Transport, link Link, providers [][]
 			if _, err := os.Stat(final); err == nil { // already moved into place
 				return final
 			}
-			return final + partSuffix
+			return dest.PartPath(idx.Files[i].Path)
 		}}
 	if d.share.idx, err = encodeIndex(idx); err != nil {
 		return nil, err
@@ -236,28 +237,23 @@ func Download(ctx context.Context, tr *quic.Transport, link Link, providers [][]
 
 	// 4. Swarm.
 	var wg sync.WaitGroup
-	alive := 0
 	for _, p := range peers {
-		have, err := p.Bitmap()
-		if err != nil || len(have) != lay.total {
-			continue
-		}
-		alive++
-		d.mu.Lock()
-		for g, h := range have {
-			if h {
-				d.avail[g]++
-			}
-		}
-		d.mu.Unlock()
 		wg.Add(1)
-		go func() {
+		go func() { // each on its own, so a peer that is slow to answer does not hold up the rest
 			defer wg.Done()
+			have, err := p.Bitmap()
+			if err != nil || len(have) != lay.total {
+				return
+			}
+			d.mu.Lock()
+			for g, h := range have {
+				if h {
+					d.avail[g]++
+				}
+			}
+			d.mu.Unlock()
 			d.worker(ctx, p, have, leaves, aead)
 		}()
-	}
-	if alive == 0 {
-		return nil, errors.New("no provider answered with a usable bitmap")
 	}
 	finished := make(chan struct{})
 	go func() { wg.Wait(); close(finished) }()
@@ -340,7 +336,7 @@ func fetchLeaves(peers []*Peer, root [32]byte) ([]manifest.Hash, error) {
 		if len(leaves) != p.Total {
 			continue
 		}
-		if manifest.MTH(leaves) != root {
+		if shareRoot(leaves) != root {
 			lastErr = errors.New("a provider sent leaves that do not match the link's root")
 			continue
 		}
@@ -352,20 +348,28 @@ func fetchLeaves(peers []*Peer, root [32]byte) ([]manifest.Hash, error) {
 // pick chooses the next chunk to request from a peer, or -1. It prefers chunks few peers
 // have (rarest-first, so rare chunks do not vanish when their only holder leaves), sampling
 // a window of eligible chunks from a random start so the first picks are random too.
-// ponytail: a sample of 64, not a global rarity index; O(1) per pick instead of O(N).
-func (d *dl) pick(have []bool, mine map[int]bool) int {
+//
+// Once every missing chunk has been requested from someone (the endgame), a peer with nothing
+// better to do repeats the request that has waited longest, if repeat allows it. Otherwise one
+// slow peer would hold the download up for as long as its whole queue takes.
+// ponytail: a sample of 64, not a global rarity index; O(1) per pick instead of O(N), except
+// near the end, where it walks the whole list. Keep a list of missing chunks if that ever shows.
+func (d *dl) pick(have []bool, mine map[int]bool, repeat bool) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	endgame := d.left <= endgameChunks
 	n := len(d.done)
 	best, bestAvail, seen := -1, 1<<30, 0
+	again := -1
 	start := rand.IntN(n)
 	for k := 0; k < n && seen < pickSample; k++ {
 		g := (start + k) % n
 		if d.done[g] || !have[g] || mine[g] {
 			continue
 		}
-		if d.inflight[g] > 0 && !endgame {
+		if d.inflight[g] > 0 {
+			if again < 0 || d.asked[g] < d.asked[again] {
+				again = g
+			}
 			continue
 		}
 		seen++
@@ -373,8 +377,13 @@ func (d *dl) pick(have []bool, mine map[int]bool) int {
 			best, bestAvail = g, d.avail[g]
 		}
 	}
+	if best < 0 && repeat {
+		best = again
+	}
 	if best >= 0 {
 		d.inflight[best]++
+		d.turn++
+		d.asked[best] = d.turn
 	}
 	return best
 }
@@ -398,7 +407,7 @@ func (d *dl) worker(ctx context.Context, p *Peer, have []bool, leaves []manifest
 	}()
 	for ctx.Err() == nil {
 		for len(out) < pipelineDepth {
-			g := d.pick(have, mine)
+			g := d.pick(have, mine, len(out) < endgameDepth)
 			if g < 0 {
 				break
 			}
