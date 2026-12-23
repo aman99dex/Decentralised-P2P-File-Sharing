@@ -4,7 +4,8 @@
 # netem sits on the way out of each, so a round trip pays the delay twice.
 set -uo pipefail
 RUNS=${RUNS:-3}; LINKS=${LINKS:-lan wan lossy}
-sysctl -qw net.core.rmem_max=7500000 net.core.wmem_max=7500000 2>/dev/null || echo "note: could not raise UDP buffers"
+# Root may exceed net.core.rmem_max, so quic-go gets the 7 MB UDP buffers it asks for here. An
+# ordinary user on Linux needs: sysctl -w net.core.rmem_max=7500000 net.core.wmem_max=7500000
 ip link add br0 type bridge; ip link set br0 up
 i=0
 for n in a b r; do
@@ -16,11 +17,11 @@ for n in a b r; do
   ip -n $n link set eth0 up; ip -n $n link set lo up
   ip -n $n route add default dev eth0   # so that multicast has somewhere to go
 done
-in() { ip netns exec "$@"; }
-in r /p2p relay --listen 10.9.0.3:4001 2>/tmp/relay.log &
-in r croc relay >/tmp/crocrelay.log 2>&1 &
-in a /usr/sbin/sshd
-in a iperf3 -s -D >/dev/null
+on() { ip netns exec "$@"; }
+on r /p2p relay --listen 10.9.0.3:4001 2>/tmp/relay.log &
+on r croc relay >/tmp/crocrelay.log 2>&1 &
+on a /usr/sbin/sshd
+on a iperf3 -s -D >/dev/null
 sleep 1
 
 now() { date +%s%N; }
@@ -32,11 +33,11 @@ check() { cmp -s /data/src/file "$1" || echo "CONTENT DIFFERS" >&2; }
 # done before it prints a code, does not (for p2p and croc alike).
 run_p2p() {
   rm -rf /data/dst; : >/tmp/s.log
-  in a /usr/bin/time -v -o /tmp/s.time /p2p send --relay 10.9.0.3:4001 "$@" /data/src/file >/tmp/s.log 2>/tmp/s.err &
+  on a /usr/bin/time -v -o /tmp/s.time /p2p send --relay 10.9.0.3:4001 "$@" /data/src/file >/tmp/s.log 2>/tmp/s.err &
   local pid=$! code=""
   while [ -z "$code" ]; do sleep 0.1; code=$(sed -n 's/^Code: //p' /tmp/s.log); done
   local t0; t0=$(now)
-  P2P_CODE=$code in b /usr/bin/time -v -o /tmp/r.time /p2p receive --yes --relay 10.9.0.3:4001 "$@" --dest /data/dst >/tmp/r.log 2>&1
+  P2P_CODE=$code on b /usr/bin/time -v -o /tmp/r.time /p2p receive --yes --relay 10.9.0.3:4001 "$@" --dest /data/dst >/tmp/r.log 2>&1
   local t1; t1=$(now); wait $pid
   check /data/dst/file; grep -q 'relay-only' <<<"$*" || grep -q '(direct' /tmp/r.log || echo "NOT DIRECT" >&2
   echo "$t0 $t1 $(peak /tmp/s.time) $(peak /tmp/r.time)"
@@ -44,10 +45,10 @@ run_p2p() {
 run_croc() {
   rm -rf /data/dst; mkdir -p /data/dst
   export CROC_SECRET="1234-bench-code-$RANDOM"
-  in a /usr/bin/time -v -o /tmp/s.time croc --yes --relay 10.9.0.3:9009 send --code "$CROC_SECRET" /data/src/file >/tmp/s.log 2>&1 &
+  on a /usr/bin/time -v -o /tmp/s.time croc --yes --relay 10.9.0.3:9009 send --code "$CROC_SECRET" /data/src/file >/tmp/s.log 2>&1 &
   local pid=$!; for _ in $(seq 300); do grep -aq 'Code is\|croc' /tmp/s.log && break; sleep 0.1; done; sleep 1
   local t0; t0=$(now)
-  (cd /data/dst && in b /usr/bin/time -v -o /tmp/r.time croc --yes --relay 10.9.0.3:9009 >/tmp/r.log 2>&1 </dev/null)
+  (cd /data/dst && on b /usr/bin/time -v -o /tmp/r.time croc --yes --relay 10.9.0.3:9009 >/tmp/r.log 2>&1 </dev/null)
   local t1; t1=$(now); wait $pid
   check /data/dst/file
   echo "$t0 $t1 $(peak /tmp/s.time) $(peak /tmp/r.time)"
@@ -55,7 +56,7 @@ run_croc() {
 run_scp() {
   rm -rf /data/dst; mkdir -p /data/dst
   local t0; t0=$(now)
-  in b /usr/bin/time -v -o /tmp/r.time scp -q -o StrictHostKeyChecking=no root@10.9.0.1:/data/src/file /data/dst/file 2>/tmp/scp.err
+  on b /usr/bin/time -v -o /tmp/r.time scp -q -o StrictHostKeyChecking=no root@10.9.0.1:/data/src/file /data/dst/file 2>/tmp/scp.err
   local t1; t1=$(now)
   check /data/dst/file
   echo "$t0 $t1 0 $(peak /tmp/r.time)"
@@ -90,6 +91,6 @@ for link in $LINKS; do
   row "p2p, relayed" run_p2p --relay-only
   row "croc" run_croc
   row "scp" run_scp
-  tcp=$(in b iperf3 -c 10.9.0.1 -R -t 8 -f M | awk '/receiver/{print $7}')
+  tcp=$(on b iperf3 -c 10.9.0.1 -R -t 8 -f M | awk '/receiver/{print $7}')
   echo "| iperf3, one TCP stream (no disk, no encryption) | $tcp MB/s | | | |"
 done

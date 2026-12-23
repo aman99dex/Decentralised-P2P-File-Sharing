@@ -23,7 +23,7 @@ linters:
         - (*github.com/quic-go/quic-go.Listener).Close
         - (*github.com/quic-go/quic-go.Transport).Close
         - (*github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/qtls.Stream).Close
-        - (*net.UDPConn).Close
+        - (*net.conn).Close # what UDPConn.Close is promoted from
         - (*os.File).Close # deferred clean-up; every write path checks its own Close
     gosec:
       excludes:

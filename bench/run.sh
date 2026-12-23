@@ -8,7 +8,5 @@ export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")"
 (cd .. && GOOS=linux GOARCH=$(go env GOARCH) CGO_ENABLED=0 go build -o bench/p2p ./cmd/p2p)
 docker build -q -t p2p-bench . >/dev/null
-# UDP buffers belong to the host: quic-go wants 7 MB and Linux allows about 200 kB by default.
-# The same setting is documented for anyone running a relay.
 docker run --rm --privileged --name p2p-bench --tmpfs /data:size=5g \
   -e RUNS="${RUNS:-3}" -e LINKS="${LINKS:-lan wan lossy}" p2p-bench
