@@ -114,12 +114,14 @@ Method, ranges and memory are in [docs/benchmarks.md](docs/benchmarks.md):
 
 | | fast LAN (1000 MB) | 200 Mbit/s, 40 ms (200 MB) | the same with 1% loss (20 MB) |
 |---|---|---|---|
-| **p2p, direct** | 295 MB/s | 21.8 MB/s | 2.1 MB/s (0.9 to 3.9) |
-| **p2p, relayed** | 205 MB/s | 21.8 MB/s | 0.8 MB/s |
-| croc 10.2.1 | 109 MB/s | 19.5 MB/s | 2.0 MB/s |
-| scp | 310 MB/s | 20.8 MB/s | 0.7 MB/s |
+| **p2p, direct** | 369 MB/s | 21.8 MB/s | 5.5 MB/s (0.9 to 8.0) |
+| croc 10.2.1, direct | 126 MB/s | 19.5 MB/s | 1.7 MB/s |
+| scp | 509 MB/s | 20.8 MB/s | 0.6 MB/s |
+| **p2p, through a relay** | 270 MB/s | 21.8 MB/s | 0.8 MB/s |
+| croc 10.2.1, through its relay | 114 MB/s | 18.6 MB/s | 1.4 MB/s |
 
-scp wins on a fast LAN. Peak memory stayed at or below 22 MB on both sides, for a 1 GB file too.
+The path of each tool was checked by counting bytes at the relay. scp wins on a fast LAN, and croc wins
+through a relay with loss. Peak memory stayed at or below 22 MB on both sides, for a 1 GB file too.
 
 **NAT traversal**, two containers behind emulated NATs with 20 ms of added delay, 20 MB each, all
 content verified. Run by CI on every push ([`lab/matrix.sh`](lab/matrix.sh)):
