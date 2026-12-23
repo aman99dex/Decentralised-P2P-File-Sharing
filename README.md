@@ -109,7 +109,7 @@ There are five direct dependencies: quic-go, `x/crypto` (ChaCha20-Poly1305), `x/
 
 ## What has been measured
 
-**Speed**, against other tools with their default settings, median of 3 runs on one GitHub machine.
+**Speed**, against other tools with default settings except for the choice of path, median of 3 runs on one GitHub machine.
 Method, ranges and memory are in [docs/benchmarks.md](docs/benchmarks.md):
 
 | | fast LAN (1000 MB) | 200 Mbit/s, 40 ms (200 MB) | the same with 1% loss (20 MB) |
