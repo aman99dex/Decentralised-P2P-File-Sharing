@@ -4,8 +4,8 @@ Real bugs found in this code by reading it as an attacker, running it as real pr
 running it on machines other than the one it was written on. Each entry says what a user or an
 attacker would have seen, why it happened, and which test now fails if it comes back.
 
-**How each was found matters**, so the entries are in three groups: shown failing first by a
-regression test, found by running real processes, and found by reading (fixed, but never seen
+**How each was found matters**, so the entries are in groups: shown failing first by a
+regression test, found by an independent review, found by running real processes, and found by reading (fixed, but never seen
 failing in the old code).
 
 ## Shown failing by a test, then fixed
@@ -46,6 +46,54 @@ answer and hashed every public key again on every comparison while sorting. A fl
 
 **A lookup returned a record for a different key.** The signature was checked, the subject was
 not. *`internal/dht/regress_test.go`*
+
+## Found by an independent review of the finished branch
+
+By then every test above was green in CI. Each of these was reproduced first, then fixed.
+The last lines of each entry say why our own tests had missed it.
+
+**Two idle relays used most of a CPU core.** A request from a server carries the server's address, and the
+other side pings that address to check it. The ping was a request from a server as well, so it was
+checked in turn, without end. Our test counts 84,259 packets in two seconds between two idle nodes on
+the old code. *Missed because* every test asked whether lookups give the right answer. The
+50-node simulation took 60 seconds; we had noticed, could not explain it, and left it.
+*`TestIdleNodesAreSilent`*
+
+**"Verified" was printed over a file with the wrong content.** Two receives of `report.pdf` into one
+folder shared one partial file. Each checked its chunks in memory, and each wrote over the
+other's. *Missed because* every test ran one receive per folder. Verifying what arrives is not
+the same as verifying what ends up on the disk. *`TestTwoReceivesOfOneNameDoNotMix`,
+`TestClaimEndsWithTheProcess`*
+
+**One hostile seeder could block a download that honest seeders could serve.** It sent the Merkle
+nodes one level up as the list of leaves. They hash to the same root, so the list was accepted, and
+no honest chunk matched it. *Missed because* our corrupt seeder corrupted data and told the truth
+about the structure. *`TestInteriorNodesAreNotLeaves`*
+
+**Editing a shared file leaked it to people without the key.** Chunks are sealed when they are asked for,
+with the chunk number as the nonce. After an edit, the same key and nonce sealed a second plaintext, and
+the XOR of the two ciphertexts is the XOR of the two versions. ADR-0012 said "the same
+plaintext, always", and nothing enforced it. *Missed because* the downloader rejected the chunk, so the
+test for a damaged seeder passed. The damage was done when the bytes left.
+*`TestChangedFileIsNotServed`*
+
+**"One guess per code" was false.** A DHT receiver ran the PAKE with the author of every record under the
+nameplate, up to 24, and someone in the middle of a relay gets one guess at each side. The number
+is now at most three per `receive`, and the documents give the real counts. *Missed because* we tested one
+run of the PAKE and wrote the claim about the whole code. *`TestForgedRecordsGetFewGuesses`,
+`TestTwoForgedRecordsDoNotBlockTheSender`*
+
+**A slow seeder made a download slower than having no second seeder.** It took 16 requests, and the fast
+seeder, long finished, could repeat them only once 8 chunks were left. With a seeder at 60 kB/s next
+to an unlimited one, 10 MB took 35 s before and 0.2 s after on the same laptop. *Missed because* every
+seeder in our tests had the same speed. *`TestSlowSeederDoesNotHoldUpFastOne`*
+
+**Smaller ones.** Nodes that gave a hostname escaped the limit per subnet
+(`TestSubnetCapCountsRealAddresses`). A computer with many addresses made a DHT record over the size
+limit and retried for ever (`TestProviderRecordFitsWithManyAddresses`). One lying node could change
+the address we announce (`TestOneLiarCannotChangeOurAddress`). A received file was reported as failed when
+Windows would not remove the partial (`TestCommitSucceedsWhenThePartCannotBeRemoved`). Names of 248 to 255
+bytes could not be received (`TestLongNames`).
 
 ## Found by running real processes
 

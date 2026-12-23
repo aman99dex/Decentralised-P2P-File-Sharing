@@ -22,7 +22,8 @@ laptop next to them. Two machines on one network do not need a third.
 - Discovery is **not trusted**. Anyone on the network can see the nameplate and can answer; they
   then fail the PAKE, which costs them one guess at 24 bits, as on a relay. The secret words
   are never sent. The hash hides nothing (there are few numbers); it only gives a fixed length.
-- The first connection that claims the nameplate gets the one attempt, and the code is then spent.
+- The first connection that claims the nameplate gets the one attempt at the sender, and the code is
+  then spent. Someone in the middle gets one more, at the receiver (ADR-0008).
 - `golang.org/x/net/ipv4` becomes a direct dependency. It was already in the build through
   quic-go. The standard library can join a group on one interface only, and a laptop usually has
   several (Wi-Fi, Ethernet, Docker, a VPN).

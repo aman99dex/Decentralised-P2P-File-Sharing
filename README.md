@@ -80,9 +80,10 @@ flowchart LR
 ```
 
 1. **A short code becomes a strong key.** `74-christmas-passenger-sterling` is a number that finds the other
-   side, and three words (24 bits) that go into SPAKE2 (RFC 9382). An attacker who is in the
-   middle gets **one** online guess per code, a chance of 1 in 16.7 million, and nothing to
-   try offline.
+   side, and three words (24 bits) that go into SPAKE2 (RFC 9382). An attacker gets
+   nothing to try offline, only a few online guesses at 1 in 16.7 million each: one against each
+   side from the middle of a relayed or LAN transfer; through the DHT, up to three against each
+   `receive` you start and one against the sender.
 2. **Then the peers look for a direct path.** One UDP socket carries everything, so the address
    the relay saw is the address the peer can reach. Both sides start at the same instant. A path
    is used only after both prove, on that path, that they hold the key.
@@ -103,8 +104,8 @@ flowchart LR
 | [`docs/adr`](docs/adr) | 13 decisions, each with the options that lost |
 | [`docs/WHAT_BROKE.md`](docs/WHAT_BROKE.md) | the bugs, and how each was found |
 
-There are four direct dependencies: quic-go, `x/crypto` (ChaCha20-Poly1305), `x/net` (multicast) and
-`filippo.io/nistec` (P-256 point arithmetic for SPAKE2, which the standard library does not expose).
+There are five direct dependencies: quic-go, `x/crypto` (ChaCha20-Poly1305), `x/net` (multicast), `x/sys`
+(file locks on Windows) and `filippo.io/nistec` (P-256 point arithmetic for SPAKE2, which the standard library does not expose).
 
 ## What has been measured
 
@@ -144,7 +145,7 @@ on disk, and a full disk.
 
 | Who | What they can do | What they cannot do |
 |---|---|---|
-| **The relay** or anyone on the path | See both IP addresses, sizes and timing. Refuse service. Make one guess at the words per code; a wrong guess ends the attempt, and the users see it | Read or change content or names |
+| **The relay** or anyone on the path | See both IP addresses, sizes and timing. Refuse service. Guess at the words, once against each side; with the DHT, up to three times against each `receive` ([ADR-0008](docs/adr/0008-code-phrase.md)). Wrong guesses end the attempt, and the users see it | Read or change content or names |
 | **A malicious sender** who has the code | Offer you a file you do not want. You see the name and size first | Write outside the folder you chose, overwrite a file, follow a symlink, use a Windows device name, or show one name and deliver another |
 | **A malicious seeder** | Send junk (found by hash, and the seeder is dropped). Learn your IP and which chunks you ask for | See names or content; make you save a wrong byte |
 | **DHT nodes** | Hide or flood records for a key they know, which blocks a rendezvous | Forge a record that leads to a successful transfer |
@@ -161,7 +162,7 @@ Not covered: hiding *that* two addresses talk, a compromised computer, and post-
 - Swarm seeders need an address the downloader can reach. `get` does not punch holes.
 - LAN discovery is IPv4 multicast, which some corporate and guest networks block.
 - A lookup in the DHT stops at the first node that answers with records, so a flood of false records
-  can hide a real one. Lookups over disjoint paths are not built.
+  can hide a real one, and `receive` gives up after three wrong senders. Lookups over disjoint paths are not built.
 - The relay has limits (connections, claims per minute, bytes per session and per day) but no
   metrics and no graceful drain.
 - Linux gives a program small UDP buffers, which costs speed on fast links. On a relay or a fast

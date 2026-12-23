@@ -6,7 +6,7 @@
   oss-security
 
 ## Context
-Anyone who has the code, or who guessed it (a 1-in-16.7M chance), controls the manifest. If
+Anyone who has the code, or who guessed it (a 1-in-16.7M chance per guess), controls the manifest. If
 the receiver writes whatever paths the sender names, a malicious sender can:
 - write outside the target directory (`../../.ssh/authorized_keys`, `C:\Windows\…`);
 - abuse Windows reserved names (`CON`, `NUL`) and alternate data streams (`a.txt:ads`);
@@ -61,6 +61,29 @@ destination at the moment of opening, on every OS. In addition:
 - Names ending in `.p2ppart` are refused, because that is what our own partial files are called.
 - The prompt also strips Unicode format characters: a right-to-left override can make `exe.gpj`
   read as `jpg.exe`.
+
+**One receiver per name, from opening the folder to closing it.** Two receives of `report.pdf` into
+one folder wrote into one `.p2ppart`, and one of them reported "verified" for a file with the
+other's bytes in it. A receive now holds an OS lock on `<name>.p2plock`, where the name is the
+top-level one from the offer.
+
+| Option | Why not |
+|---|---|
+| Create the lock file with `O_EXCL` | A crash leaves it behind and blocks every later resume |
+| Lock each `.p2ppart` | One open file per file received; a large folder runs out of descriptors |
+| A random partial name per receive | Nothing to resume from |
+| **Lock one file per offered name (chosen)** | The kernel releases the lock when the process dies; an empty file may stay behind, which blocks nobody |
+
+It is `flock` on Unix, from the standard library, and `LockFileEx` on Windows, from
+`golang.org/x/sys`. That module becomes a direct dependency; it was already in the build through
+quic-go. On a file system without locks we go on without one, so there two simultaneous receives of
+one name are not detected.
+
+**Long names.** `.p2ppart` made a legal name of 248 to 255 bytes too long to create. Its end is then
+replaced by a hash, for the partial file only.
+
+**A partial that cannot be removed** once the final file is linked into place is not an error: the
+file has been received. The next receive of that file removes it.
 
 ## What an interviewer might ask
 - *Where's the trust boundary?* The PAKE proves who you're talking to. It doesn't prove

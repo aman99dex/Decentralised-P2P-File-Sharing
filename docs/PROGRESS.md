@@ -44,3 +44,6 @@ DHT lookups, relay metrics and graceful drain, upgrading to a direct path during
 - 2026-12-24: Hardening pass on branch `engine`: read every package as an attacker, ran it as real
   processes, fixed what broke (docs/WHAT_BROKE.md). Added LAN mode, `--json`, Ctrl-C handling, a
   comparison benchmark, and CI jobs for the NAT lab, real processes, fuzzing and the release.
+- 2026-12-24: An independent review of `engine` reproduced twelve more defects, among them an endless
+  ping loop, a wrong file reported as verified, and nonce reuse after an edit. All fixed with
+  regression tests (docs/WHAT_BROKE.md). The share link format changed.

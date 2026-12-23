@@ -228,3 +228,24 @@ cancelled context into a socket deadline; `tls.ConnectionState.ExportKeyingMater
 finished file get a hard link instead of a rename? Why is a relay limit per IPv6 address no
 limit? Why can a symmetric NAT connect to a full-cone NAT but not to a port-restricted one? What is wrong with
 comparing two benchmark runs when both the code and the machine changed?
+
+---
+
+## 2026-12-24: fixes after an independent review
+
+**Built.** The entries under "Found by an independent review" in [WHAT_BROKE.md](WHAT_BROKE.md).
+
+**Concepts.**
+- *A check that triggers a check* never ends. Ask what each message causes the other side to send.
+- *A Merkle root commits to the leaves, not to their number.* Sign or hash the count with it.
+- *Deterministic encryption is safe only while the plaintext is fixed.* Enforce it where bytes leave.
+- *An OS lock belongs to a process and dies with it; a lock file does not.*
+- *Count a security bound over the whole flow*, not over one run of the protocol.
+- *A failure test needs an attacker who lies about structure*, not only about data.
+
+**Go features.** `syscall.Flock`, `windows.LockFileEx`, build tags; a test that starts its own binary as
+a second process; hiding a concrete type in an interface to count packets.
+
+**Quiz seeds.** Why must the lock file be removed before it is unlocked? Why does the limit on
+guesses not count failed connections? What can someone compute from two ciphertexts under one key
+and nonce? Why did a green test for a damaged seeder hide a leak?

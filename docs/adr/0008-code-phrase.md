@@ -35,19 +35,44 @@ also has to work as a lookup key for rendezvous without leaking the secret part.
       relay address, seq, expiry ≤ 10 min}`, signed by that key.
     - **That public key is bound into SPAKE2 identity A.** A receiver that follows a forged
       or replayed record runs the PAKE against the wrong identity, and confirmation fails.
-- **Accepted residual risk:** an attacker can still burn individual codes (a DoS). They get
-  one guess each, and the sender simply retries with a new code.
+- **Accepted residual risk:** an attacker can still burn individual codes (a DoS). Each
+  attempt gives them the guesses counted below, and the sender simply retries with a new code.
 
 ## Consequences
-- An attacker who squats a nameplate or impersonates a sender still gets only one online guess
-  (the same guarantee as wormhole).
+- An attacker who squats a nameplate or impersonates a sender gets one online guess per
+  run of the PAKE. How many runs that makes is counted in the update below.
 - Typing the code at a prompt adds a small amount of friction compared with croc. We accept
   that.
 - DHT records reveal the sender's relay address, not the sender's own IP. The IP is
   exchanged only inside the encrypted channel (ADR-0005).
 
+## Update, 2026-12-24: how many guesses, really
+Earlier versions of this file said "one guess per code". That holds for one run of the PAKE, not for
+one code. An independent review counted eight against a single `receive`.
+
+| Attacker | Guesses at 1 in 16.7M each |
+|---|---|
+| In the middle, relay or LAN mode | 2: one posing as the sender, one posing as the receiver |
+| Forged DHT records | at most 3 for each `receive` that is started, plus 1 against the sender |
+
+Before, a DHT receiver tried every record under the nameplate, up to 24 (three nodes, eight records
+each). It now stops after **three** failed code checks and tells the user to get a new code.
+
+| Limit | Cost |
+|---|---|
+| 1 | One forged record blocks an honest sender half of the time |
+| **3 (chosen)** | Two forgers cannot block anyone. With `n` ≥ 2 forged records the honest sender is still reached with probability 3/(n+1) |
+| none | Forgers never block anyone, but every record is a guess |
+
+Records are tried in random order. They used to be sorted by a sequence number that their author
+picks, so forgers could always go first. A failed connection does not count, because it
+gives away nothing about the words. The attacker can still block a rendezvous by flooding the key,
+which was true before (ADR-0011). Running `receive` again with the same code gives three more guesses,
+which is why the message asks for a new code.
+
 ## What an interviewer might ask
 - *Is 24 bits enough?* Yes, because guessing is online-only and every failure aborts the
-  transfer. An attacker gets one attempt, and the legitimate pair notices it.
+  transfer. An attacker gets a handful of attempts, and the legitimate pair
+  notices them.
 - *Why not put the code in the DHT key?* It would make offline enumeration possible, which
   turns a 1-in-16.7M online guess into a certain offline match.

@@ -1,7 +1,7 @@
 // Package lan finds a sender on the local network, so two machines on the same Wi-Fi need no
 // relay and no internet (ADR-0013). The receiver multicasts a question carrying a hash of the
 // code's nameplate; the sender with that nameplate answers with its QUIC port. Nothing here is
-// trusted: whoever answers still has to pass the PAKE, and gets one guess at the words.
+// trusted: whoever answers still has to pass the PAKE, and gets one guess at the words per run.
 package lan
 
 import (

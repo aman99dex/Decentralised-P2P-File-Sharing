@@ -46,6 +46,15 @@ to find the sender's relay from the code alone, so any relay can serve and none 
   publishers for a key. Someone who learns a nameplate or a share root can fill those places with
   their own records. That blocks a rendezvous; it does not expose data.
 
+## Update after an independent review, 2026-12-24
+- **A ping never carries `From`.** `From` asks the other side to check us, and the check is a ping. When
+  that ping carried `From` too, two idle nodes checked each other as fast as the CPU allowed.
+- **The cap per /24 counts the address a node answered from**, not the one it claims. A hostname
+  has no /24, so nodes that called themselves by name were not capped.
+- **Our own public address is decided by vote**, one per server, a tie going to the server that
+  answered first. Before, the last answer won, and one liar could make a sharer announce an address of the
+  liar's choice. Many liars can still outvote the rest.
+
 ## Not built (known gaps)
 Bucket refresh and republish (records live 10 min, so republish is unnecessary; refresh would
 matter for long-lived nodes), disjoint-path lookups, the S/Kademlia puzzle, persistence of the
@@ -59,6 +68,6 @@ routing table, per-record write tokens. A long-lived public deployment should ad
   20 RPCs on 40 nodes (α = 3), and 1 round when the record sits near the first node asked.
 - *What stops someone planting a record for my code?* They can publish one (anyone can), but it
   fails the PAKE: it costs them one guess at 24 bits, and the receiver moves on to the next
-  record. A flood of records is capped at 8 publishers per key per node.
+  record, three failures at most (ADR-0008). A flood of records is capped at 8 publishers per key per node.
 - *Eclipse attack?* Prefer long-lived contacts, cap per /24, only admit answered contacts.
   Not fully solved without disjoint lookups and the puzzle (listed above).

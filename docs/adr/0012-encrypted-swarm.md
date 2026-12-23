@@ -29,7 +29,8 @@ rendezvous (DHT) is public, so the content must stay secret from them.
   - *Piece picking:* approximate rarest-first (sample 64 eligible chunks from a random start,
     take the one the fewest peers have), so the first picks are random too.
   - *Pipelining:* 16 outstanding requests per peer.
-  - *Endgame:* when 8 chunks remain, every peer is asked for the missing ones; the first copy wins.
+  - *Endgame:* when every missing chunk has been requested from someone, a peer with nothing else to
+    do repeats the requests that have waited longest, two at a time; the first copy wins.
   - *Bad chunk:* hash mismatch drops that peer and returns its chunks to the pool.
   - *Resume:* existing `.p2ppart` data is re-sealed and re-hashed against the leaves.
 - **Skipped on purpose:** choking and tit-for-tat (peers are not scarce-bandwidth strangers
@@ -39,6 +40,18 @@ rendezvous (DHT) is public, so the content must stay secret from them.
 Every wait on a peer has a deadline, the download ends when the last chunk is written and does not
 wait for slow duplicates of it, and `share` says "announced" only when a DHT node has stored the
 record.
+
+After an independent review, the same day:
+- **The root in the link covers the number of chunks:** `SHA-256(label ‖ count ‖ MTH)`. A Merkle root
+  alone does not. The nodes one level above the leaves hash to the same root, so a hostile peer
+  could pass those off as the leaves, and then no honest chunk matched. RFC 6962 has the same property and
+  signs the tree size next to the root. Links made before this change do not work.
+- **A seeder checks each sealed chunk against its leaf before it sends a byte.** If the shared
+  file has changed, sealing it again would encrypt a second plaintext under the same key and
+  nonce, and anyone with both ciphertexts could compute the XOR of the two versions. A damaged
+  seeder therefore refuses now, where it used to send a chunk that the downloader rejected.
+- **The endgame starts by need, not at "8 chunks left".** A slow peer could hold 16 chunks while
+  the fast ones sat idle.
 
 ## Known gaps
 - **Providers must be reachable** (public address, your LAN, or a forwarded port). A provider
@@ -51,7 +64,8 @@ record.
   check a chunk from an untrusted peer before decrypting. With a plaintext root, verification
   would need the key or would leak a content hash (a confirmation oracle).
 - *Why is the nonce the chunk number safe?* The key is unique per share and each (key, nonce)
-  pair always seals the same plaintext, so a nonce is never reused with different data.
+  pair always seals the same plaintext, so a nonce is never reused with different data. The
+  seeder enforces that: a chunk whose hash has changed is not sent.
 - *Why rarest-first?* To keep rare chunks alive: if the only holder of a chunk leaves, nobody can
   finish. BitTorrent's measured finding (Cohen, Legout et al.) is that it keeps availability high.
 - *What does a seeder learn?* The root, the downloader's IP and which chunks it asks for; never
