@@ -43,6 +43,7 @@ const (
 const (
 	pathID        = 1 // the relayed path is 0 (ADR-0004)
 	maxCandidates = 16
+	maxLearned    = 4                // addresses learned from the peer's punch packets
 	negotiation   = 10 * time.Second // for each exchange of control messages
 )
 
@@ -203,9 +204,13 @@ func Upgrade(ctx context.Context, e *Endpoint, s *session.Session, isSender bool
 	defer cancel()
 	var won *path
 	if len(theirs) > 0 {
-		go punch(actx, e, theirs)
+		mark, err := punchMark(s.Ke)
+		if err != nil {
+			return nil, nil, err
+		}
+		go punch(actx, e, theirs, mark)
 		if isSender {
-			won = dialAny(actx, e, s, theirs)
+			won = dialAny(actx, e, s, theirs, mark)
 		} else {
 			won = accept(actx, e, s)
 		}
@@ -253,33 +258,49 @@ func expect(c *secure.Conn, want byte) ([]byte, error) {
 }
 
 // dialAny is the sender's side: dial every candidate at once; the first that confirms wins.
-func dialAny(ctx context.Context, e *Endpoint, s *session.Session, addrs []netip.AddrPort) *path {
-	out := make(chan *path, len(addrs))
-	var wg sync.WaitGroup
+// It also dials any new address that the peer's punch packets arrive from. Behind a symmetric
+// NAT the peer's packets leave through a port nobody could have listed, and if our own NAT lets
+// them in, that port is the way back (ICE calls this a peer-reflexive candidate, RFC 8445).
+func dialAny(ctx context.Context, e *Endpoint, s *session.Session, addrs []netip.AddrPort, mark []byte) *path {
 	dctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	for _, a := range addrs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ua := net.UDPAddrFromAddrPort(a)
-			qc, err := e.Tr.Dial(dctx, ua, qtls.Client(ALPN), qtls.Config())
-			if err != nil {
-				return
-			}
-			st, err := qc.OpenStreamSync(dctx)
-			if err != nil {
-				qc.CloseWithError(1, "")
-				return
-			}
-			conn, err := confirmPath(dctx, st, s, true)
-			if err != nil {
-				qc.CloseWithError(1, "")
-				return
-			}
-			out <- &path{qc, st, conn, ua}
-		}()
+	out := make(chan *path)
+	var wg sync.WaitGroup
+	dial := func(a netip.AddrPort) {
+		defer wg.Done()
+		if p := dialOne(dctx, e, s, a); p != nil {
+			out <- p
+		}
 	}
+	known := map[netip.AddrPort]bool{}
+	for _, a := range addrs {
+		known[a] = true
+		wg.Add(1)
+		go dial(a)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 128)
+		for learned := 0; learned < maxLearned; {
+			n, from, err := e.Tr.ReadNonQUICPacket(dctx, buf)
+			if err != nil {
+				return
+			}
+			ua, ok := from.(*net.UDPAddr)
+			if !ok || !hmac.Equal(buf[:n], mark) {
+				continue // not our peer: a stranger must not make us dial an address of its choice
+			}
+			a := netip.AddrPortFrom(ua.AddrPort().Addr().Unmap(), ua.AddrPort().Port())
+			if known[a] {
+				continue
+			}
+			known[a] = true
+			learned++
+			wg.Add(1)
+			go dial(a)
+		}
+	}()
 	go func() { wg.Wait(); close(out) }()
 	var won *path
 	for p := range out {
@@ -293,14 +314,38 @@ func dialAny(ctx context.Context, e *Endpoint, s *session.Session, addrs []netip
 	return won
 }
 
+func dialOne(ctx context.Context, e *Endpoint, s *session.Session, a netip.AddrPort) *path {
+	ua := net.UDPAddrFromAddrPort(a)
+	qc, err := e.Tr.Dial(ctx, ua, qtls.Client(ALPN), qtls.Config())
+	if err != nil {
+		return nil
+	}
+	st, err := qc.OpenStreamSync(ctx)
+	if err == nil {
+		var conn *secure.Conn
+		if conn, err = confirmPath(ctx, st, s, true); err == nil {
+			return &path{qc, st, conn, ua}
+		}
+	}
+	qc.CloseWithError(1, "")
+	return nil
+}
+
+// punchMark is the payload of our punch packets: a zero byte, which QUIC packets never start
+// with (RFC 9443), and a value only the two peers can compute.
+func punchMark(ke []byte) ([]byte, error) {
+	k, err := hkdf.Key(sha256.New, ke, nil, "p2p/1 punch", 16)
+	return append([]byte{0}, k...), err
+}
+
 // punch sends small UDP packets toward the peer's candidates until ctx ends. They open (and
 // keep open) a hole in our own NAT for the peer's address, and need no answer.
-func punch(ctx context.Context, e *Endpoint, addrs []netip.AddrPort) {
+func punch(ctx context.Context, e *Endpoint, addrs []netip.AddrPort, mark []byte) {
 	t := time.NewTicker(200 * time.Millisecond)
 	defer t.Stop()
 	for {
 		for _, a := range addrs {
-			_, _ = e.Tr.WriteTo([]byte("p2p punch"), net.UDPAddrFromAddrPort(a)) // sent again in 200 ms
+			_, _ = e.Tr.WriteTo(mark, net.UDPAddrFromAddrPort(a)) // sent again in 200 ms
 		}
 		select {
 		case <-ctx.Done():

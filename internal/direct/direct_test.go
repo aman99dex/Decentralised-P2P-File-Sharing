@@ -197,6 +197,35 @@ func TestStrangerDialingInIsRejected(t *testing.T) {
 	}
 }
 
+// Behind a symmetric NAT the receiver's packets leave through a port that is in no candidate
+// list. If they reach the sender, the sender must dial the address they came from.
+func TestSenderLearnsAddressFromPunchPackets(t *testing.T) {
+	p, ctx := connect(t)
+	sCh := make(chan error, 1)
+	go func() {
+		c, info, err := direct.Upgrade(ctx, p.sEp, p.sSess, true, opts(p.sObs, true))
+		if err == nil {
+			defer info.Close()
+			c.WriteMsg(1, []byte("hi"))
+			c.End()
+		}
+		sCh <- err
+	}()
+	o := opts(p.rObs, true)
+	o.Local = []string{"192.0.2.1:9"} // the only address it advertises leads nowhere
+	c, info, err := direct.Upgrade(ctx, p.rEp, p.rSess, false, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer info.Close()
+	if typ, msg, err := c.ReadMsg(); err != nil || typ != 1 || string(msg) != "hi" {
+		t.Fatalf("got %d %q %v from the direct path", typ, msg, err)
+	}
+	if err := <-sCh; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // directOpts advertises only an unreachable address (TEST-NET-1), so the attempt must time
 // out and both sides must fall back, whatever real network interfaces the machine has.
 func directOpts(obs string) direct.Options {
