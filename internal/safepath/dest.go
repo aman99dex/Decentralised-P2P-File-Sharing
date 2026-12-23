@@ -69,7 +69,7 @@ func OpenDest(dir, name string) (*Dest, error) {
 	if err := Check(name); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // G703: dir is the user's own --dest; names from the sender go through the root below
 		return nil, err
 	}
 	r, err := os.OpenRoot(dir)
@@ -78,7 +78,7 @@ func OpenDest(dir, name string) (*Dest, error) {
 	}
 	d := &Dest{root: r, lockName: sideName(name, lockSuffix)}
 	if err := d.acquire(); err != nil {
-		r.Close()
+		_ = r.Close()
 		return nil, fmt.Errorf("%s: %w", Display(name), err)
 	}
 	return d, nil
