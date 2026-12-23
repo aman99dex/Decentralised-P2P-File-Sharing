@@ -103,13 +103,14 @@ func TestSimDHT(t *testing.T) {
 		}
 		return n
 	}
+	publisher := client() // one is enough; each lookup below starts from a fresh client, as a user's does
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	var rounds, rpcs []int
 	found := 0
 	const lookups = 100
 	for i := 0; i < lookups; i++ {
 		key := dht.RendezvousKey(fmt.Sprint(100000 + i))
-		if _, err := client().Publish(ctx, dht.NewRecord(priv, key, []byte("v"), 1, dht.MaxTTL)); err != nil {
+		if _, err := publisher.Publish(ctx, dht.NewRecord(priv, key, []byte("v"), 1, dht.MaxTTL)); err != nil {
 			t.Fatal(err)
 		}
 		recs, st, err := client().Lookup(ctx, key)
@@ -253,7 +254,10 @@ func TestSimCorruption(t *testing.T) {
 		}
 		badPath := filepath.Join(t.TempDir(), "data.bin")
 		os.WriteFile(badPath, badData, 0o644)
-		evil := swarm.WithPath(sh, func(int) string { return badPath })
+		evil, err := swarm.WithPath(sh, func(int) string { return badPath })
+		if err != nil {
+			t.Fatal(err)
+		}
 		provs := [][]string{{startSeeder(t, evil, 20).addr}, {startSeeder(t, sh, 20).addr}, {startSeeder(t, sh, 20).addr}}
 		dest := t.TempDir()
 		res, err := swarm.Download(ctxT(t, time.Minute), udpTransport(t), sh.Link, provs, swarm.Options{Dest: dest, Confirm: yes})

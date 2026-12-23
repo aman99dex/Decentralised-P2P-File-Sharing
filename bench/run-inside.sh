@@ -50,10 +50,10 @@ run_p2p() {
   [ $# = 1 ] || grep -q '(direct' /tmp/r.log || echo "NOT DIRECT" >&2
   finish $t0 $t1 /data/dst/file
 }
-run_croc() {
+run_croc() { # options for croc send...
   rm -rf /data/dst; mkdir -p /data/dst; : >/tmp/s.log; : >/tmp/s.err
   export CROC_SECRET="1234-bench-code-$RANDOM"
-  on a /usr/bin/time -v -o /tmp/s.time timeout $MAX croc --yes --ignore-stdin --relay 10.9.0.3:9009 send /data/src/file >/tmp/s.log 2>&1 </dev/null &
+  on a /usr/bin/time -v -o /tmp/s.time timeout $MAX croc --yes --ignore-stdin --relay 10.9.0.3:9009 send "$@" /data/src/file >/tmp/s.log 2>&1 </dev/null &
   local pid=$!; for _ in $(seq 300); do grep -aq 'Code is' /tmp/s.log && break; sleep 0.1; done; sleep 1
   local t0; t0=$(now)
   (cd /data/dst && on b /usr/bin/time -v -o /tmp/r.time timeout $MAX croc --yes --ignore-stdin --relay 10.9.0.3:9009 >/tmp/r.log 2>&1 </dev/null) || kill $pid
@@ -67,15 +67,20 @@ run_scp() {
   finish $t0 "$(now)" /data/dst/file
 }
 
+relayed() { on r awk '/eth0:/ {print $2}' /proc/net/dev; } # bytes that have arrived at the relay's machine
+
+# The "via relay" column is measured, not taken from what a tool says: bytes that arrived at the
+# relay's machine during the runs, as a share of the bytes transferred.
 row() { # name, command...
   local name=$1; shift
-  local out=()
+  local out=() before; before=$(relayed)
   for _ in $(seq "$RUNS"); do out+=("$("$@")"); done
-  printf '%s\n' "${out[@]}" | grep . | awk -v name="$name" -v mb="$MB" '
+  local via=$((($(relayed) - before) / (MB * 10000 * RUNS)))
+  printf '%s\n' "${out[@]}" | grep . | awk -v name="$name" -v mb="$MB" -v via="$via" '
     {s[NR] = mb / (($2 - $1) / 1e9); if ($3 > a) a = $3; if ($4 > b) b = $4}
-    END {if (!NR) {print "| " name " | failed | | | |"; exit}
+    END {if (!NR) {print "| " name " | failed | | | | |"; exit}
          n = asort_(s); med = s[int((n + 1) / 2)];
-         printf "| %s | %.1f MB/s | %.1f to %.1f | %s | %s |\n", name, med, s[1], s[n], a ? a " MB" : "n/a", b ? b " MB" : "n/a"}
+         printf "| %s | %.1f MB/s | %.1f to %.1f | %d%% | %s | %s |\n", name, med, s[1], s[n], via, a ? a " MB" : "n/a", b ? b " MB" : "n/a"}
     function asort_(x,  i, j, t) {for (i = 1; i <= NR; i++) for (j = i + 1; j <= NR; j++) if (x[j] < x[i]) {t = x[i]; x[i] = x[j]; x[j] = t}; return NR}'
 }
 
@@ -92,11 +97,12 @@ for link in $LINKS; do
   done
   rm -rf /data/dst; mkdir -p /data/src; head -c ${MB}000000 /dev/urandom >/data/src/file
   echo; echo "### $link: $WHAT, ${MB} MB of random data, median of $RUNS"
-  echo; echo "| tool | throughput | range | sender peak memory | receiver peak memory |"; echo "|---|---|---|---|---|"
+  echo; echo "| tool | throughput | range | via relay | sender peak memory | receiver peak memory |"; echo "|---|---|---|---|---|---|"
   row "p2p, direct" run_p2p
   row "p2p, relayed" run_p2p --relay-only
   row "croc" run_croc
+  row "croc --no-local" run_croc --no-local
   row "scp" run_scp
   tcp=$(on b iperf3 -c 10.9.0.1 -R -t 8 -f M | awk '/receiver/{print $7}')
-  echo "| iperf3, one TCP stream (no disk, no encryption) | $tcp MB/s | | | |"
+  echo "| iperf3, one TCP stream (no disk, no encryption) | $tcp MB/s | | | | |"
 done
