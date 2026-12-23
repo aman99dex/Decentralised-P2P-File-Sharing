@@ -24,7 +24,7 @@ on a iperf3 -s -D >/dev/null
 sleep 1
 
 now() { date +%s%N; }
-peak() { awk '/Maximum resident/{printf "%d", $6/1024}' "$1"; }
+peak() { awk '/Maximum resident/{m = $6/1024} END{printf "%d", m}' "$1"; }
 MAX=120 # seconds before a transfer counts as failed
 finish() { # start, end, received file: prints the result line, or nothing if the file is wrong
   echo "  run: $((($2 - $1) / 1000000)) ms" >&2
