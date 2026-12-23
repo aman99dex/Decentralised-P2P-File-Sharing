@@ -68,6 +68,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	context.AfterFunc(ctx, stop) // the first Ctrl-C stops cleanly; a second one kills us
+	if len(os.Args) < 2 || os.Args[1] != "relay" {
+		// quic-go logs a warning when the UDP buffers are small, as they are on a stock Linux. It
+		// is useful to whoever runs a relay, and noise to someone sending a file.
+		_ = os.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
+	}
 	os.Exit(run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
