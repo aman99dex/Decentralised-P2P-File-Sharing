@@ -79,11 +79,18 @@ It is `flock` on Unix, from the standard library, and `LockFileEx` on Windows, f
 quic-go. On a file system without locks we go on without one, so there two simultaneous receives of
 one name are not detected.
 
+Known limit: the lock is per folder and top-level name. Receiving the folder `album` into `d` while
+another receive writes `x` into `d/album` takes two different locks, and if the first folder contains an
+`x` too, they can share a partial. Locking every partial would close this at the price of an open file for
+each file received.
+
 **Long names.** `.p2ppart` made a legal name of 248 to 255 bytes too long to create. Its end is then
 replaced by a hash, for the partial file only.
 
 **A partial that cannot be removed** once the final file is linked into place is not an error: the
-file has been received. The next receive of that file removes it.
+file has been received. But it is then a second name for the finished file, wherever that is moved, and
+writing to it would overwrite the finished file. So a partial with more than one link is never written to: the next
+receive removes it and starts fresh, or fails if it cannot.
 
 ## What an interviewer might ask
 - *Where's the trust boundary?* The PAKE proves who you're talking to. It doesn't prove

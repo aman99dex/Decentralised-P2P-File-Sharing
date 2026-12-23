@@ -61,13 +61,16 @@ each). It now stops after **three** failed code checks and tells the user to get
 | Limit | Cost |
 |---|---|
 | 1 | One forged record blocks an honest sender half of the time |
-| **3 (chosen)** | Two forgers cannot block anyone. With `n` ≥ 2 forged records the honest sender is still reached with probability 3/(n+1) |
-| none | Forgers never block anyone, but every record is a guess |
+| **3 (chosen)** | Two forged records cannot keep a receiver from the honest sender. With `n` ≥ 2 forged records the honest sender is still reached with probability 3/(n+1) |
+| none | Wrong guesses never block anyone, but every record is a guess |
 
 Records are tried in random order. They used to be sorted by a sequence number that their author
 picks, so forgers could always go first. A failed connection does not count, because it
-gives away nothing about the words. The attacker can still block a rendezvous by flooding the key,
-which was true before (ADR-0011). Running `receive` again with the same code gives three more guesses,
+gives away nothing about the words. It costs time instead: a relay that does not answer is given up after
+10 seconds, and a sender who goes silent during the handshake after 15, so two forged records delay a
+receiver by at most 50 seconds. The attacker can still block a rendezvous by flooding the key,
+which was true before (ADR-0011), or by claiming the code at the
+honest relay first, which spends it. Running `receive` again with the same code gives three more guesses,
 which is why the message asks for a new code.
 
 ## What an interviewer might ask

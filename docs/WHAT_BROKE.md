@@ -95,6 +95,28 @@ the address we announce (`TestOneLiarCannotChangeOurAddress`). A received file w
 Windows would not remove the partial (`TestCommitSucceedsWhenThePartCannotBeRemoved`). Names of 248 to 255
 bytes could not be received (`TestLongNames`).
 
+## Found by checking those fixes again
+
+**One of the fixes could destroy a file that had been received.** A finished file is hard-linked to its
+final name, and then the `.p2ppart` name is removed. If the removal failed, we used to report an
+error; the review called that wrong, because the file was in place, so we made it silent. Nobody
+asked what the left-over name was. It was not a copy, it was the same file. Move the finished file somewhere
+safe, receive a new version, and the new version was written through the left-over name into the file you
+had moved. A crash between the two steps did the same, and had since hard links were
+introduced. A partial with a second name is now removed before anything is written, and the receive
+fails if it cannot be. *Missed because* the test for the silent removal checked the return value and the
+clean-up, not what the next receive would do. *`TestLeftOverPartialDoesNotOverwriteTheFinishedFile`,
+`TestLeftOverPartialThatCannotBeRemovedIsAnError`*
+
+**One forged record could hang `receive` for ever.** We had just written that two forgers cannot
+block a rendezvous. That was tested with forgers who answer. A relay that accepts the connection and
+says nothing was waited for without limit, because keep-alives hold the connection open. A relay
+now has 10 seconds, name lookup included. *`TestSilentRelay`, `TestTwoForgedRecordsDoNotBlockTheSender`*
+
+**Receiving failed on NFS without a lock service**, although a comment said such file systems were
+handled. The error there (`ENOLCK`) is not one Go calls "unsupported". Tested on the error value only, not
+on a real NFS mount. *`TestFilesystemWithoutLocks`*
+
 ## Found by running real processes
 
 **Behind a symmetric NAT we used the relay although a direct path existed.** With the sender behind

@@ -165,6 +165,8 @@ Not covered: hiding *that* two addresses talk, a compromised computer, and post-
 - LAN discovery is IPv4 multicast, which some corporate and guest networks block.
 - A lookup in the DHT stops at the first node that answers with records, so a flood of false records
   can hide a real one, and `receive` gives up after three wrong senders. Lookups over disjoint paths are not built.
+- Do not run two receives at once where one writes into a folder the other is receiving
+  ([ADR-0009](docs/adr/0009-receiver-path-safety.md)). Two receives of the same name are refused.
 - The relay has limits (connections, claims per minute, bytes per session and per day) but no
   metrics and no graceful drain.
 - Linux gives a program small UDP buffers, which costs speed on fast links. On a relay or a fast
