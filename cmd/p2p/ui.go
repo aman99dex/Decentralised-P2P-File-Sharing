@@ -67,7 +67,7 @@ func (u *ui) progress() (update func(done, total int64), summary func() string) 
 		}
 		every := 100 * time.Millisecond
 		if u.json || !u.tty {
-			every = time.Second
+			every = 200 * time.Millisecond
 		}
 		if done < total && t.Sub(last) < every {
 			return

@@ -29,9 +29,11 @@ wait_for() { # file, pattern
 field() { sed -n "s/.*\"$2\":\"\\([^\"]*\\)\".*/\\1/p" "$1" | head -1; }
 same() { diff -r "$1" "$2" >/dev/null; }
 send() { "$P2P" send --json "$@" >"$W/send.log" 2>&1 & SEND=$!; wait_for "$W/send.log" '"code"' && CODE=$(field "$W/send.log" code); }
-receive() { P2P_CODE=$CODE "$P2P" receive --json --yes "$@" >"$W/recv.log" 2>&1; }
-partial() { [ -n "$(find "$1" -name '*.p2ppart' -size +0 2>/dev/null)" ] && grep -q '"done":[1-9][0-9]\{6,\}' "$W/recv.log"; }
-until_moving() { for _ in $(seq 600); do partial "$1" && return 0; sleep 0.05; done; return 1; }
+receive() { P2P_CODE=$CODE "$P2P" receive --json --yes "$@" >"$W/recv.log" 2>&1; local rc=$?; [ $rc = 0 ] || (sleep 5; kill $SEND 2>/dev/null) & return $rc; }
+partial() { [ -n "$(find "$1" -name '*.p2ppart' -size +0 2>/dev/null)" ] && grep -q '"done":[1-9][0-9]\{6,\}' "$W/recv.log" && ! grep -q '"event":"done"' "$W/recv.log"; }
+until_moving() { for _ in $(seq 600); do partial "$1" && return 0; sleep 0.05; done; echo "never saw it part way"; return 1; }
+# A relay allows 5 claims a minute per address, so each group of tests brings its own.
+new_relay() { PORT=$((${PORT:-4420} + 1)); R1=127.0.0.1:$PORT; "$P2P" relay --listen $R1 --public $R1 >"$W/relay1.log" 2>&1 & RELAY1=$!; wait_for "$W/relay1.log" listening; }
 
 mkdir -p "$W/src/album/sub"
 head -c "${MB}000000" /dev/urandom >"$W/src/album/big.bin"
@@ -69,6 +71,7 @@ check "wrong code: sender exits 1, nothing written" eval '[ $sc = 1 ] && [ ! -e 
 CODE=$GOOD; receive --relay $R1 --dest "$W/d5"
 check "wrong code: the right code no longer works either" grep -q "no such code" "$W/recv.log"
 
+new_relay
 # kill -9 the receiver part way, then start again with a new code.
 send --relay $R1 --relay-only "$ALBUM"
 P2P_CODE=$CODE "$P2P" receive --json --yes --relay $R1 --relay-only --dest "$W/d6" >"$W/recv.log" 2>&1 & RECV=$!
@@ -94,9 +97,9 @@ check "relay killed during a direct transfer: it still completes" eval '[ $rc = 
 
 # Swarm: one sharer, one downloader that seeds, then the seeder's copy is damaged on disk.
 "$P2P" share --json --bootstrap $R2 "$ALBUM" >"$W/share.log" 2>&1 & SHARE=$!
-wait_for "$W/share.log" '"link"'; sleep 1; LINK=$(field "$W/share.log" link)
+wait_for "$W/share.log" '"announced"'; LINK=$(field "$W/share.log" link)
 P2P_LINK=$LINK "$P2P" get --yes --bootstrap $R3 --seed --dest "$W/g1" >"$W/get1.log" 2>&1 & GET1=$!
-wait_for "$W/get1.log" Seeding; sleep 1
+wait_for "$W/get1.log" Announced
 check "share/get: folder identical" same "$ALBUM" "$W/g1/album"
 P2P_LINK=$LINK "$P2P" get --yes --bootstrap $R2 --dest "$W/g2" >"$W/get2.log" 2>&1
 check "swarm of two: identical, both peers contributed" eval 'same "$ALBUM" "$W/g2/album" && [ $(grep -c "chunks from" "$W/get2.log") = 2 ]'

@@ -23,20 +23,32 @@ import (
 
 // announce keeps a signed provider record for root in the DHT fresh (records live 10 minutes)
 // until ctx ends. The record lists the addresses downloaders can dial.
-func announce(ctx context.Context, node *dht.Node, ep *direct.Endpoint, root [32]byte, stderr io.Writer) {
+func announce(ctx context.Context, node *dht.Node, ep *direct.Endpoint, root [32]byte, u *ui, stderr io.Writer) {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return
 	}
+	told := false
 	for seq := uint64(1); ctx.Err() == nil; seq++ {
-		val, _ := json.Marshal(map[string][]string{"addrs": ep.Candidates(node.Observed())})
+		addrs := ep.Candidates(node.Observed())
+		val, _ := json.Marshal(map[string][]string{"addrs": addrs})
 		rec := dht.NewRecord(priv, dht.ProviderKey(root), val, seq, dht.MaxTTL)
-		if _, err := node.Publish(ctx, rec); err != nil {
-			fmt.Fprintf(stderr, "could not announce to the DHT: %v\n", err)
+		wait := dht.MaxTTL * 4 / 5
+		n, err := node.Publish(ctx, rec)
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err != nil:
+			wait = time.Minute
+			fmt.Fprintf(stderr, "could not announce to the DHT, trying again in a minute: %v\n", err)
+		case !told:
+			told = true
+			u.event("announced", map[string]any{"nodes": n})
+			u.say("Announced on %d DHT node(s) as %s. Seeding; press Ctrl-C to stop.\n", n, strings.Join(addrs, ", "))
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(dht.MaxTTL * 4 / 5):
+		case <-time.After(wait):
 		}
 	}
 }
@@ -92,8 +104,7 @@ func cmdShare(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		if err := node.Bootstrap(ctx, strings.Split(boot, ",")); err != nil {
 			return err
 		}
-		go announce(ctx, node, ep, sh.Link.Root, stderr)
-		u.say("Announced to the DHT as %s. Seeding; press Ctrl-C to stop.\n", strings.Join(ep.Candidates(node.Observed()), ", "))
+		go announce(ctx, node, ep, sh.Link.Root, u, stderr)
 	}
 	<-ctx.Done()
 	return nil
@@ -189,7 +200,7 @@ func cmdGet(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		u.say("  %d chunks from %s\n", n, addr)
 	}
 	if *seed && node != nil {
-		go announce(ctx, node, ep, link.Root, stderr)
+		go announce(ctx, node, ep, link.Root, u, stderr)
 		u.say("Seeding; press Ctrl-C to stop.\n")
 		<-ctx.Done()
 	}
