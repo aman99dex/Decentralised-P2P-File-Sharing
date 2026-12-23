@@ -5,7 +5,7 @@ name: bench
 on:
   workflow_dispatch:
   push:
-    paths: ["bench/**", ".github/workflows/bench.yml"]
+    paths: ["bench/**", "internal/sim/**", ".github/workflows/bench.yml"]
 
 permissions:
   contents: read
@@ -23,4 +23,21 @@ jobs:
           go-version-file: go.mod
       - name: Load the network emulator
         run: sudo modprobe sch_netem || (sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem)
-      - run: bench/run.sh | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: bench/run.sh 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+
+  # Swarm speedup, churn, corruption and DHT lookups with many nodes in one process.
+  simulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - run: go test -run TestSim -v -count=1 -timeout 12m ./internal/sim | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        env:
+          P2P_SIM: "1"

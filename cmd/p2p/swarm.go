@@ -201,7 +201,6 @@ func cmdGet(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	}
 	if *seed && node != nil {
 		go announce(ctx, node, ep, link.Root, u, stderr)
-		u.say("Seeding; press Ctrl-C to stop.\n")
 		<-ctx.Done()
 	}
 	return nil

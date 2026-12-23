@@ -107,8 +107,8 @@ for k in $(seq 0 5 $((MB - 1))); do printf 'damaged' | dd of="$W/g1/album/big.bi
 P2P_LINK=$LINK "$P2P" get --yes --bootstrap $R2 --dest "$W/g3" >"$W/get3.log" 2>&1
 check "seeder with a damaged file: download still identical" same "$ALBUM" "$W/g3/album"
 kill -9 $SHARE; wait $SHARE 2>/dev/null
-P2P_LINK=$LINK "$P2P" get --yes --bootstrap $R2 --dest "$W/g4" >"$W/get4.log" 2>&1
-check "only the damaged seeder left: fails, no finished file" eval '[ $? != 0 ] && [ ! -e "$W/g4/album/big.bin" ]'
+P2P_LINK=$LINK "$P2P" get --yes --bootstrap $R2 --dest "$W/g4" >"$W/get4.log" 2>&1; rc=$?
+check "only the damaged seeder left: fails, no finished file" eval '[ $rc = 1 ] && [ ! -e "$W/g4/album/big.bin" ]'
 kill $GET1
 
 # A full disk: the sender learns the reason, and the partial file stays for a resume.
