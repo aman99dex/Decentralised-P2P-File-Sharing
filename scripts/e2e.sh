@@ -56,12 +56,22 @@ check "direct: folder identical, path was direct" eval 'same "$ALBUM" "$W/d1/alb
 send --relay $R1 --relay-only "$ALBUM"; receive --relay $R1 --relay-only --dest "$W/d2"; wait $SEND
 check "relayed: folder identical, path was relayed" eval 'same "$ALBUM" "$W/d2/album" && grep -q "\"path\":\"relayed\"" "$W/recv.log"'
 
+# The same without --json, printed: this is what a person sees.
+"$P2P" send --relay $R1 "$ALBUM" >"$W/send.txt" 2>&1 & SEND=$!
+wait_for "$W/send.txt" Code: && P2P_CODE=$(sed -n 's/^Code: //p' "$W/send.txt") "$P2P" receive --yes --relay $R1 --dest "$W/d0" >"$W/recv.txt" 2>&1
+wait $SEND
+printf '\n$ p2p send --relay %s album\n' $R1; cat "$W/send.txt"
+printf '\n$ p2p receive --relay %s\n' $R1; cat "$W/recv.txt"; echo
+check "text output: folder identical" same "$ALBUM" "$W/d0/album"
+rm -rf "$W/d0" "$W/d1" "$W/d2"
+
 send --bootstrap $R2 "$ALBUM"; receive --bootstrap $R3 --dest "$W/d3"; wait $SEND
 check "DHT: sender knows only relay 2, receiver only relay 3" same "$ALBUM" "$W/d3/album"
 
 send "$ALBUM"; receive --dest "$W/d4"; wait $SEND
 check "LAN: no relay at all" eval 'same "$ALBUM" "$W/d4/album" && grep -q "\"path\":\"lan\"" "$W/recv.log"'
 
+new_relay
 # Wrong words: both sides fail, nothing is written, and the code is spent.
 send --relay $R1 "$ALBUM"; GOOD=$CODE
 CODE=$(echo "$CODE" | sed 's/-.*//')-aardvark-adroitness-absurd; [ "$CODE" = "$GOOD" ] && CODE=${CODE%absurd}accrue

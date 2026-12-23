@@ -106,7 +106,7 @@ func (u *ui) progress() (update func(done, total int64), summary func() string) 
 			s += fmt.Sprintf(" (%s/s)", manifest.HumanBytes(int64(float64(moved)/el.Seconds())))
 		}
 		if first > 0 {
-			s += fmt.Sprintf(", %s was already here", manifest.HumanBytes(first))
+			s += fmt.Sprintf(", %s kept from an earlier run", manifest.HumanBytes(first))
 		}
 		if u.tty {
 			s = "\n" + s
