@@ -62,7 +62,7 @@ func request1(ctx context.Context, tr *quic.Transport, addr string, req request)
 
 // readReply reads one reply, giving up if ctx ends first.
 func readReply(ctx context.Context, s *Stream) (reply, error) {
-	stop := context.AfterFunc(ctx, func() { s.Stream.SetReadDeadline(time.Now()) })
+	stop := context.AfterFunc(ctx, func() { s.SetReadDeadline(time.Now()) })
 	defer stop()
 	rep, err := readJSON[reply](s)
 	if err != nil {

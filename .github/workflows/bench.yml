@@ -1,0 +1,26 @@
+name: bench
+
+# Runs when the benchmark itself changes, or by hand. Numbers from a shared CI machine vary;
+# the tools are always compared within one run.
+on:
+  workflow_dispatch:
+  push:
+    paths: ["bench/**", ".github/workflows/bench.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Load the network emulator
+        run: sudo modprobe sch_netem || (sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem)
+      - run: bench/run.sh | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,95 @@
+#!/bin/bash
+# Runs inside the bench container. Three network namespaces on one bridge:
+#   a (10.9.0.1, sender)   b (10.9.0.2, receiver)   r (10.9.0.3, relay for p2p and croc)
+# netem sits on the way out of each, so a round trip pays the delay twice.
+set -uo pipefail
+RUNS=${RUNS:-3}; LINKS=${LINKS:-lan wan lossy}
+sysctl -qw net.core.rmem_max=7500000 net.core.wmem_max=7500000 2>/dev/null || echo "note: could not raise UDP buffers"
+ip link add br0 type bridge; ip link set br0 up
+i=0
+for n in a b r; do
+  i=$((i + 1))
+  ip netns add $n
+  ip link add v$n type veth peer name eth0 netns $n
+  ip link set v$n master br0 up
+  ip -n $n addr add 10.9.0.$i/24 dev eth0
+  ip -n $n link set eth0 up; ip -n $n link set lo up
+  ip -n $n route add default dev eth0   # so that multicast has somewhere to go
+done
+in() { ip netns exec "$@"; }
+in r /p2p relay --listen 10.9.0.3:4001 2>/tmp/relay.log &
+in r croc relay >/tmp/crocrelay.log 2>&1 &
+in a /usr/sbin/sshd
+in a iperf3 -s -D >/dev/null
+sleep 1
+
+now() { date +%s%N; }
+peak() { awk '/Maximum resident/{printf "%d", $6/1024}' "$1"; }
+check() { cmp -s /data/src/file "$1" || echo "CONTENT DIFFERS" >&2; }
+
+# Each tool prints: MB/s, sender peak RSS (MB), receiver peak RSS (MB). The clock runs from
+# starting the receiver to its exit, so connection setup counts and the sender's hashing,
+# done before it prints a code, does not (for p2p and croc alike).
+run_p2p() {
+  rm -rf /data/dst; : >/tmp/s.log
+  in a /usr/bin/time -v -o /tmp/s.time /p2p send --relay 10.9.0.3:4001 "$@" /data/src/file >/tmp/s.log 2>/tmp/s.err &
+  local pid=$! code=""
+  while [ -z "$code" ]; do sleep 0.1; code=$(sed -n 's/^Code: //p' /tmp/s.log); done
+  local t0; t0=$(now)
+  P2P_CODE=$code in b /usr/bin/time -v -o /tmp/r.time /p2p receive --yes --relay 10.9.0.3:4001 "$@" --dest /data/dst >/tmp/r.log 2>&1
+  local t1; t1=$(now); wait $pid
+  check /data/dst/file; grep -q 'relay-only' <<<"$*" || grep -q '(direct' /tmp/r.log || echo "NOT DIRECT" >&2
+  echo "$t0 $t1 $(peak /tmp/s.time) $(peak /tmp/r.time)"
+}
+run_croc() {
+  rm -rf /data/dst; mkdir -p /data/dst
+  export CROC_SECRET="1234-bench-code-$RANDOM"
+  in a /usr/bin/time -v -o /tmp/s.time croc --yes --relay 10.9.0.3:9009 send --code "$CROC_SECRET" /data/src/file >/tmp/s.log 2>&1 &
+  local pid=$!; for _ in $(seq 300); do grep -aq 'Code is\|croc' /tmp/s.log && break; sleep 0.1; done; sleep 1
+  local t0; t0=$(now)
+  (cd /data/dst && in b /usr/bin/time -v -o /tmp/r.time croc --yes --relay 10.9.0.3:9009 >/tmp/r.log 2>&1 </dev/null)
+  local t1; t1=$(now); wait $pid
+  check /data/dst/file
+  echo "$t0 $t1 $(peak /tmp/s.time) $(peak /tmp/r.time)"
+}
+run_scp() {
+  rm -rf /data/dst; mkdir -p /data/dst
+  local t0; t0=$(now)
+  in b /usr/bin/time -v -o /tmp/r.time scp -q -o StrictHostKeyChecking=no root@10.9.0.1:/data/src/file /data/dst/file 2>/tmp/scp.err
+  local t1; t1=$(now)
+  check /data/dst/file
+  echo "$t0 $t1 0 $(peak /tmp/r.time)"
+}
+
+row() { # name, command...
+  local name=$1; shift
+  local out=()
+  for _ in $(seq "$RUNS"); do out+=("$("$@")"); done
+  printf '%s\n' "${out[@]}" | awk -v name="$name" -v mb="$MB" '
+    {s[NR] = mb / (($2 - $1) / 1e9); if ($3 > a) a = $3; if ($4 > b) b = $4}
+    END {n = asort_(s); med = s[int((n + 1) / 2)];
+         printf "| %s | %.0f MB/s | %.0f to %.0f | %s | %s |\n", name, med, s[1], s[n], a ? a " MB" : "n/a", b ? b " MB" : "n/a"}
+    function asort_(x,  i, j, t) {for (i = 1; i <= NR; i++) for (j = i + 1; j <= NR; j++) if (x[j] < x[i]) {t = x[i]; x[i] = x[j]; x[j] = t}; return NR}'
+}
+
+echo "kernel $(uname -r), $(nproc) CPUs ($(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -1)), $(croc --version), $(/p2p version)"
+for link in $LINKS; do
+  case $link in
+  lan)   MB=1000; NET="";                                     WHAT="no limit, no added delay" ;;
+  wan)   MB=200;  NET="delay 20ms rate 200mbit limit 10000";  WHAT="200 Mbit/s, 40 ms round trip" ;;
+  lossy) MB=200;  NET="delay 20ms rate 200mbit loss 1% limit 10000"; WHAT="200 Mbit/s, 40 ms round trip, 1% loss each way" ;;
+  esac
+  for n in a b r; do
+    ip netns exec $n tc qdisc del dev eth0 root 2>/dev/null
+    [ -n "$NET" ] && { ip netns exec $n tc qdisc add dev eth0 root netem $NET || exit 1; }
+  done
+  mkdir -p /data/src; head -c ${MB}000000 /dev/urandom >/data/src/file
+  echo; echo "### $link: $WHAT, ${MB} MB of random data, median of $RUNS"
+  echo; echo "| tool | throughput | range | sender peak memory | receiver peak memory |"; echo "|---|---|---|---|---|"
+  row "p2p, direct" run_p2p
+  row "p2p, relayed" run_p2p --relay-only
+  row "croc" run_croc
+  row "scp" run_scp
+  tcp=$(in b iperf3 -c 10.9.0.1 -R -t 8 -f M | awk '/receiver/{print $7}')
+  echo "| iperf3, one TCP stream (no disk, no encryption) | $tcp MB/s | | | |"
+done
