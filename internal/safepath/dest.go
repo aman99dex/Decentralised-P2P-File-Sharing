@@ -190,7 +190,16 @@ func (d *Dest) Prepare(name string, size int64, good func(idx int, chunk []byte)
 	if err == nil && !st.Mode().IsRegular() {
 		return nil, false, fmt.Errorf("%s is not a regular file", Display(part))
 	}
-	f, err := d.root.OpenFile(part, os.O_RDWR|os.O_CREATE, 0o644)
+	flags := os.O_RDWR
+	if err == nil {
+		if fresh, err = d.dropLinked(part); err != nil {
+			return nil, false, err
+		}
+	}
+	if fresh {
+		flags |= os.O_CREATE | os.O_EXCL
+	}
+	f, err := d.root.OpenFile(part, flags, 0o644)
 	if err != nil {
 		return nil, false, err
 	}
@@ -202,6 +211,25 @@ func (d *Dest) Prepare(name string, size int64, good func(idx int, chunk []byte)
 		return have, false, nil
 	}
 	return have, false, scan(f, size, have, good)
+}
+
+// dropLinked removes part if the file has a second name. That name is a finished file: Commit
+// links before it removes, and a crash or a program holding the partial open can come between.
+// Writing to the partial would then overwrite the finished file, wherever it has been moved.
+func (d *Dest) dropLinked(part string) (dropped bool, err error) {
+	f, err := d.root.Open(part)
+	if err != nil {
+		return false, err
+	}
+	linked, err := hardLinked(f)
+	_ = f.Close()
+	if err != nil || !linked {
+		return false, err
+	}
+	if err := d.root.Remove(part); err != nil {
+		return false, fmt.Errorf("%s is a second name of a finished file and cannot be removed: %w", Display(part), err)
+	}
+	return true, nil
 }
 
 func scan(f *os.File, size int64, have []bool, good func(int, []byte) bool) error {
@@ -229,7 +257,7 @@ func (d *Dest) Commit(name string) error {
 	switch {
 	case err == nil:
 		// The file is in place, so this has succeeded. The other name may be impossible to remove
-		// just now (on Windows, while someone reads it); Prepare tries again next time.
+		// just now (on Windows, while someone reads it). Prepare never writes to one that is left.
 		_ = d.root.Remove(part)
 		return nil
 	case errors.Is(err, fs.ErrExist):

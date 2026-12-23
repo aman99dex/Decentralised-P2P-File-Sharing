@@ -18,3 +18,5 @@ func holdOpen(t *testing.T, path string) (release func()) {
 	}
 	return func() { windows.CloseHandle(h) }
 }
+
+var errNoLocks = windows.ERROR_INVALID_FUNCTION

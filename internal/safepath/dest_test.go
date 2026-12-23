@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -89,5 +90,79 @@ func TestCommitSucceedsWhenThePartCannotBeRemoved(t *testing.T) {
 	}
 	if _, err := os.Stat(keep); err == nil {
 		t.Fatal("the left-over partial file was not cleaned up")
+	}
+}
+
+// finish receives content as f and leaves the partial linked to it, as a crash between Commit's
+// two steps does.
+func finish(t *testing.T, d *Dest, dir, content string) {
+	t.Helper()
+	receive(t, d, content)
+	if err := os.Link(filepath.Join(dir, "f"), filepath.Join(dir, "f"+PartSuffix)); err != nil {
+		t.Skipf("no hard links here: %v", err)
+	}
+}
+
+func receive(t *testing.T, d *Dest, content string) {
+	t.Helper()
+	if _, done, err := d.Prepare("f", int64(len(content)), func(int, []byte) bool { return false }); err != nil || done {
+		t.Fatal(done, err)
+	}
+	p, err := d.OpenPart("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.WriteAt([]byte(content), 0); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	if err := d.Commit("f"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A left-over partial is the finished file under a second name. Receiving a new version into it
+// overwrote the old one, even after the user had moved that somewhere safe.
+func TestLeftOverPartialDoesNotOverwriteTheFinishedFile(t *testing.T) {
+	dir := t.TempDir()
+	d := open(t, dir, "f")
+	defer d.Close()
+	finish(t, d, dir, "version 1")
+	kept := filepath.Join(dir, "kept")
+	if err := os.Rename(filepath.Join(dir, "f"), kept); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, d, "version 2")
+	for path, want := range map[string]string{kept: "version 1", filepath.Join(dir, "f"): "version 2"} {
+		if b, err := os.ReadFile(path); string(b) != want {
+			t.Errorf("%s holds %q, want %q (%v)", filepath.Base(path), b, want, err)
+		}
+	}
+}
+
+func TestLeftOverPartialThatCannotBeRemovedIsAnError(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Unix removes a file whoever has it open")
+	}
+	dir := t.TempDir()
+	d := open(t, dir, "f")
+	defer d.Close()
+	finish(t, d, dir, "version 1")
+	kept := filepath.Join(dir, "kept")
+	if err := os.Rename(filepath.Join(dir, "f"), kept); err != nil {
+		t.Fatal(err)
+	}
+	defer holdOpen(t, filepath.Join(dir, "f"+PartSuffix))()
+	if _, _, err := d.Prepare("f", 3, all); err == nil {
+		t.Error("accepted a partial that is another file")
+	}
+	if b, _ := os.ReadFile(kept); string(b) != "version 1" {
+		t.Errorf("the finished file now holds %q", b)
+	}
+}
+
+func TestFilesystemWithoutLocks(t *testing.T) {
+	if err := lockErr(errNoLocks); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("%v would stop every receive on such a filesystem", err)
 	}
 }

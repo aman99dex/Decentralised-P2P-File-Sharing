@@ -19,6 +19,25 @@ func tryLock(f *os.File) error {
 		case errors.Is(err, syscall.EWOULDBLOCK):
 			return ErrBusy
 		}
-		return err
+		return lockErr(err)
 	}
+}
+
+// lockErr marks the errors that mean "this filesystem has no locks". ENOLCK is what NFS says when
+// its lock service is not running, and Go does not count it as unsupported.
+func lockErr(err error) error {
+	if errors.Is(err, syscall.ENOLCK) {
+		return errors.ErrUnsupported
+	}
+	return err
+}
+
+// hardLinked reports whether f has more than one name.
+func hardLinked(f *os.File) (bool, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	return ok && sys.Nlink > 1, nil
 }
