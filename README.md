@@ -9,7 +9,8 @@ Code: 4-tiger-orbit-quantum         Code: 4-tiger-orbit-quantum
                                     ▕██████████████▏ verified ✓
 ```
 
-> **Status: under construction (Phase 0 of 8).** The roadmap is in [SPEC.md](SPEC.md) §5.
+> **Status: build complete through Phase 6; Phase 7 (proof) in progress.** Numbers are in
+> [docs/benchmarks.md](docs/benchmarks.md). Not yet released or deployed.
 
 ## How it works (the short version)
 
