@@ -18,9 +18,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"os"
-	"path/filepath"
+	"time"
 
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/manifest"
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/safepath"
@@ -43,7 +43,13 @@ const (
 const (
 	leavesPerMsg = 4096      // 128 KiB of hashes per LEAVES record
 	filesBatch   = 512 << 10 // approximate bytes of file entries per FILES record
-	partSuffix   = ".p2ppart"
+	partSuffix   = safepath.PartSuffix
+
+	// maxNameBytes bounds the memory a sender's file list can take before the user is asked.
+	maxNameBytes = 32 << 20
+	// stall is how long one chunk may take to move before the peer is considered gone.
+	// Generous on purpose: 256 KiB in two minutes is 2 kB/s.
+	stall = 2 * time.Minute
 )
 
 // ErrDeclined is returned to the sender when the receiver says no, and to the receiver when
@@ -75,20 +81,36 @@ func expect(c *secure.Conn, want byte) ([]byte, error) {
 	case msgReject:
 		return nil, fmt.Errorf("%w: %s", ErrDeclined, safepath.Display(string(p)))
 	case msgError:
-		return nil, fmt.Errorf("peer reported an error: %s", safepath.Display(string(p)))
+		return nil, peerError(safepath.Display(string(p)))
 	}
 	return nil, fmt.Errorf("unexpected message type %d (wanted %d)", typ, want)
 }
 
-// fail tells the peer why we are stopping, best effort, and returns err.
+// peerError is a reason the other side gave for stopping.
+type peerError string
+
+func (e peerError) Error() string { return "the other side stopped: " + string(e) }
+
+// fail tells the peer why we are stopping, best effort, and returns err. File errors are cut
+// down to their cause ("no space left on device"): the path names our user and folders.
 func fail(c *secure.Conn, err error) error {
-	c.WriteMsg(msgError, []byte(err.Error()))
+	msg := err.Error()
+	var pe *fs.PathError
+	var le *os.LinkError
+	switch {
+	case errors.As(err, &pe):
+		msg = pe.Err.Error()
+	case errors.As(err, &le):
+		msg = le.Err.Error()
+	}
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = c.WriteMsg(msgError, []byte(msg)) // err matters more than failing to report it
 	return err
 }
 
 // Send offers m to the receiver and streams the chunks it still needs. progress, if not
-// nil, is called with the running count of chunk bytes written to the wire.
-func Send(c *secure.Conn, m *manifest.Manifest, progress func(sent int64)) error {
+// nil, is called with the bytes the receiver has or has been sent, and the total.
+func Send(c *secure.Conn, m *manifest.Manifest, progress func(done, total int64)) error {
 	head, _ := json.Marshal(offerMsg{m.Name, len(m.Files), hex.EncodeToString(m.Root[:])})
 	if err := c.WriteMsg(msgOffer, head); err != nil {
 		return err
@@ -148,47 +170,90 @@ func Send(c *secure.Conn, m *manifest.Manifest, progress func(sent int64)) error
 		have[i] = p[4:]
 	}
 
-	var sent int64
+	// From here the receiver speaks once: DONE, or the reason it gave up (disk full, bad
+	// chunk). Listen while sending, so a failure stops us at once instead of after the rest of
+	// the file.
+	verdict := make(chan error, 1)
+	go func() { _, err := expect(c, msgDone); verdict <- err }()
+
+	total := m.Total()
+	done := total // counts what the receiver already had, so a resumed transfer starts part way
+	for i, f := range m.Files {
+		for idx := range f.Leaves {
+			if have[i][idx/8]>>(idx%8)&1 == 0 {
+				done -= int64(manifest.ChunkLen(f.Size, idx))
+			}
+		}
+	}
+	if progress != nil {
+		progress(done, total)
+	}
 	buf := make([]byte, 8+manifest.ChunkSize)
 	for i, f := range m.Files {
 		if len(f.Leaves) == 0 {
 			continue
 		}
-		fh, err := os.Open(m.FullPath(i))
-		if err != nil {
-			return fail(c, err)
+		if err := sendFile(c, m, i, have[i], buf, verdict, func(n int) {
+			if done += int64(n); progress != nil {
+				progress(done, total)
+			}
+		}); err != nil {
+			return err
 		}
-		for idx := range f.Leaves {
-			if have[i][idx/8]>>(idx%8)&1 == 1 {
-				continue
-			}
-			n := manifest.ChunkLen(f.Size, idx)
-			binary.BigEndian.PutUint32(buf, uint32(i))
-			binary.BigEndian.PutUint32(buf[4:], uint32(idx))
-			if _, err := fh.ReadAt(buf[8:8+n], int64(idx)*manifest.ChunkSize); err != nil {
-				fh.Close()
-				return fail(c, fmt.Errorf("%s changed while sending: %w", f.Path, err))
-			}
-			if manifest.LeafHash(buf[8:8+n]) != f.Leaves[idx] {
-				fh.Close()
-				return fail(c, fmt.Errorf("%s changed while sending", f.Path))
-			}
-			if err := c.WriteMsg(msgChunk, buf[:8+n]); err != nil {
-				fh.Close()
-				return err
-			}
-			sent += int64(n)
-			if progress != nil {
-				progress(sent)
-			}
-		}
-		fh.Close()
 	}
 
-	if _, err := expect(c, msgDone); err != nil {
+	c.SetDeadline(time.Time{}) // the receiver may still be flushing to a slow disk
+	if err := <-verdict; err != nil {
 		return err
 	}
 	return c.End()
+}
+
+// sendFile streams the chunks of file i that the receiver does not have.
+func sendFile(c *secure.Conn, m *manifest.Manifest, i int, have, buf []byte, verdict <-chan error, sent func(int)) error {
+	f := m.Files[i]
+	fh, err := os.Open(m.FullPath(i))
+	if err != nil {
+		return fail(c, err)
+	}
+	defer fh.Close()
+	binary.BigEndian.PutUint32(buf, uint32(i))
+	for idx := range f.Leaves {
+		if have[idx/8]>>(idx%8)&1 == 1 {
+			continue
+		}
+		select {
+		case err := <-verdict:
+			if err == nil {
+				err = errors.New("the receiver said it was done too early")
+			}
+			return err
+		default:
+		}
+		n := manifest.ChunkLen(f.Size, idx)
+		binary.BigEndian.PutUint32(buf[4:], uint32(idx))
+		if _, err := fh.ReadAt(buf[8:8+n], int64(idx)*manifest.ChunkSize); err != nil {
+			return fail(c, fmt.Errorf("%s changed while sending: %w", f.Path, err))
+		}
+		if manifest.LeafHash(buf[8:8+n]) != f.Leaves[idx] {
+			return fail(c, fmt.Errorf("%s changed while sending", f.Path))
+		}
+		c.SetDeadline(time.Now().Add(stall))
+		if err := c.WriteMsg(msgChunk, buf[:8+n]); err != nil {
+			// The receiver's own explanation, if it got through, beats "stream closed".
+			var why peerError
+			select {
+			case v := <-verdict:
+				if errors.As(v, &why) {
+					return why
+				}
+			case <-time.After(time.Second):
+			}
+			return err
+		}
+		sent(n)
+	}
+	return nil
 }
 
 // Options configure Receive.
@@ -214,24 +279,13 @@ func Receive(c *secure.Conn, o Options) (*Result, error) {
 	if err != nil {
 		return nil, fail(c, err)
 	}
-	names := make([]string, len(m.Files))
-	finals := make([]string, len(m.Files))
-	for i, f := range m.Files {
-		names[i] = f.Path
-	}
-	if err := safepath.CheckAll(names); err != nil {
-		return nil, fail(c, err)
-	}
-	for i := range m.Files {
-		if finals[i], err = safepath.Join(o.Dest, names[i]); err != nil {
+	for _, f := range m.Files {
+		if err := safepath.Conflict(o.Dest, f.Path, f.Size); err != nil {
 			return nil, fail(c, err)
-		}
-		if _, err := os.Lstat(finals[i]); err == nil {
-			return nil, fail(c, fmt.Errorf("%s already exists; move it away first", safepath.Display(names[i])))
 		}
 	}
 	if !o.Confirm(safepath.Display(m.Name), len(m.Files), m.Total()) {
-		c.WriteMsg(msgReject, []byte("receiver declined"))
+		_ = c.WriteMsg(msgReject, []byte("receiver declined")) // we are leaving either way
 		return nil, ErrDeclined
 	}
 	if err := c.WriteMsg(msgAccept, nil); err != nil {
@@ -240,95 +294,131 @@ func Receive(c *secure.Conn, o Options) (*Result, error) {
 	if err := readLeaves(c, m); err != nil {
 		return nil, fail(c, err)
 	}
-
-	parts, have, err := preparePartFiles(o.Dest, m, finals)
+	dest, err := safepath.OpenDest(o.Dest)
 	if err != nil {
 		return nil, fail(c, err)
 	}
-	defer func() {
-		for _, p := range parts {
-			if p != nil {
-				p.Close()
+	defer dest.Close()
+	if err := receiveChunks(c, m, dest, o.Progress); err != nil {
+		return nil, err
+	}
+	res := &Result{Name: safepath.Display(m.Name), Total: m.Total()}
+	for _, f := range m.Files {
+		res.Files = append(res.Files, dest.Path(f.Path))
+	}
+	// Every file is verified and in place, so this side has succeeded whatever happens next.
+	// Tell the sender, then wait for its END so that DONE is not lost by closing too soon.
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	if c.WriteMsg(msgDone, nil) == nil {
+		_, _, _ = c.ReadMsg()
+	}
+	return res, nil
+}
+
+// receiveChunks works out what is missing, asks for it, and writes each chunk once it has
+// been verified. It keeps one file open at a time: a folder of 100,000 files must not need
+// 100,000 file descriptors.
+func receiveChunks(c *secure.Conn, m *manifest.Manifest, dest *safepath.Dest, progress func(done, total int64)) error {
+	total := m.Total()
+	have := make([][]bool, len(m.Files))
+	missing := make([]int, len(m.Files)) // chunks still to come, per file
+	var done int64
+	left := 0
+	for i, f := range m.Files {
+		var inPlace bool
+		var err error
+		have[i], inPlace, err = dest.Prepare(f.Path, f.Size, func(idx int, b []byte) bool {
+			return manifest.LeafHash(b) == f.Leaves[idx]
+		})
+		if err != nil {
+			return fail(c, err)
+		}
+		bits := binary.BigEndian.AppendUint32(nil, uint32(i))
+		bits = append(bits, make([]byte, (len(have[i])+7)/8)...)
+		for idx, ok := range have[i] {
+			if ok {
+				done += int64(manifest.ChunkLen(f.Size, idx))
+				bits[4+idx/8] |= 1 << (idx % 8)
+			} else {
+				missing[i]++
 			}
 		}
-	}()
-
-	var done int64
-	missing := 0
-	for i, f := range m.Files {
-		for idx := range f.Leaves {
-			if have[i][idx/8]>>(idx%8)&1 == 1 {
-				done += int64(manifest.ChunkLen(f.Size, idx))
-			} else {
-				missing++
+		left += missing[i]
+		if missing[i] == 0 && !inPlace { // a complete partial file: only the final move was lost
+			if err := dest.Commit(f.Path); err != nil {
+				return fail(c, err)
 			}
 		}
 		if len(f.Leaves) > 0 {
-			if err := c.WriteMsg(msgHave, append(binary.BigEndian.AppendUint32(nil, uint32(i)), have[i]...)); err != nil {
-				return nil, err
+			if err := c.WriteMsg(msgHave, bits); err != nil {
+				return err
 			}
 		}
 	}
-	total := m.Total()
-	if o.Progress != nil {
-		o.Progress(done, total)
+	if progress != nil {
+		progress(done, total)
 	}
 
-	for ; missing > 0; missing-- {
+	cur := -1
+	var part *os.File
+	defer func() {
+		if part != nil {
+			part.Close()
+		}
+	}()
+	for ; left > 0; left-- {
+		c.SetDeadline(time.Now().Add(stall))
 		p, err := expect(c, msgChunk)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if len(p) < 8 {
-			return nil, fail(c, errors.New("short CHUNK"))
+			return fail(c, errors.New("short CHUNK"))
 		}
 		fi, idx := int(binary.BigEndian.Uint32(p)), int(binary.BigEndian.Uint32(p[4:]))
 		data := p[8:]
 		if fi >= len(m.Files) || idx >= len(m.Files[fi].Leaves) {
-			return nil, fail(c, errors.New("CHUNK out of range"))
+			return fail(c, errors.New("CHUNK out of range"))
 		}
 		f := m.Files[fi]
-		if have[fi][idx/8]>>(idx%8)&1 == 1 {
-			return nil, fail(c, errors.New("CHUNK sent twice"))
+		if have[fi][idx] {
+			return fail(c, errors.New("CHUNK sent twice"))
 		}
 		if len(data) != manifest.ChunkLen(f.Size, idx) || manifest.LeafHash(data) != f.Leaves[idx] {
-			return nil, fail(c, fmt.Errorf("chunk %d of %s failed verification", idx, safepath.Display(f.Path)))
+			return fail(c, fmt.Errorf("chunk %d of %s failed verification", idx, safepath.Display(f.Path)))
+		}
+		if fi != cur {
+			if part != nil {
+				if err := part.Close(); err != nil {
+					return fail(c, err)
+				}
+			}
+			if part, err = dest.OpenPart(f.Path); err != nil {
+				return fail(c, err)
+			}
+			cur = fi
 		}
 		// Verified: only now does it touch the disk.
-		if _, err := parts[fi].WriteAt(data, int64(idx)*manifest.ChunkSize); err != nil {
-			return nil, fail(c, err)
+		if _, err := part.WriteAt(data, int64(idx)*manifest.ChunkSize); err != nil {
+			return fail(c, err)
 		}
-		have[fi][idx/8] |= 1 << (idx % 8)
+		have[fi][idx] = true
 		done += int64(len(data))
-		if o.Progress != nil {
-			o.Progress(done, total)
-		}
-	}
-
-	res := &Result{Name: safepath.Display(m.Name), Total: total}
-	for i, f := range m.Files {
-		if parts[i] != nil {
-			if err := parts[i].Close(); err != nil {
-				return nil, fail(c, err)
+		if missing[fi]--; missing[fi] == 0 {
+			err := part.Close()
+			part, cur = nil, -1
+			if err == nil {
+				err = dest.Commit(f.Path)
 			}
-			parts[i] = nil
-			if _, err := os.Lstat(finals[i]); err == nil {
-				return nil, fail(c, fmt.Errorf("%s appeared during the transfer", safepath.Display(f.Path)))
-			}
-			if err := os.Rename(finals[i]+partSuffix, finals[i]); err != nil {
-				return nil, fail(c, err)
+			if err != nil {
+				return fail(c, err)
 			}
 		}
-		res.Files = append(res.Files, finals[i])
+		if progress != nil {
+			progress(done, total)
+		}
 	}
-	if err := c.WriteMsg(msgDone, nil); err != nil {
-		return nil, err
-	}
-	// The transfer only counts as complete once the sender's END arrives.
-	if _, _, err := c.ReadMsg(); err != io.EOF {
-		return nil, errors.New("connection ended without a clean END")
-	}
-	return res, nil
+	return nil
 }
 
 // readOffer reads OFFER and FILES, enforcing every limit before anything is allocated.
@@ -345,6 +435,8 @@ func readOffer(c *secure.Conn) (*manifest.Manifest, error) {
 		return nil, fmt.Errorf("offer has %d files; the limit is %d", o.Files, manifest.MaxFiles)
 	}
 	m := &manifest.Manifest{Name: o.Name}
+	var paths []string
+	nameBytes := 0
 	if m.Root, err = hash(o.Root); err != nil {
 		return nil, err
 	}
@@ -362,8 +454,18 @@ func readOffer(c *secure.Conn) (*manifest.Manifest, error) {
 			if err != nil {
 				return nil, err
 			}
+			if nameBytes += len(f.Path); nameBytes > maxNameBytes {
+				return nil, fmt.Errorf("file names take more than %d bytes", maxNameBytes)
+			}
+			if err := safepath.Check(f.Path); err != nil {
+				return nil, fmt.Errorf("unsafe name %q: %w", safepath.Display(f.Path), err)
+			}
+			paths = append(paths, f.Path)
 			m.Files = append(m.Files, manifest.File{Path: f.Path, Size: f.Size, Root: r})
 		}
+	}
+	if err := safepath.CheckOffer(o.Name, paths); err != nil {
+		return nil, err
 	}
 	if err := manifest.CheckSizes(m.Files); err != nil {
 		return nil, err
@@ -388,7 +490,7 @@ func readLeaves(c *secure.Conn, m *manifest.Manifest) error {
 	for i := range m.Files {
 		f := &m.Files[i]
 		want := manifest.NumChunks(f.Size)
-		f.Leaves = make([]manifest.Hash, 0, want)
+		f.Leaves = make([]manifest.Hash, 0, min(want, leavesPerMsg)) // grow as hashes arrive, not on the sender's word
 		for len(f.Leaves) < want {
 			p, err := expect(c, msgLeaves)
 			if err != nil {
@@ -410,58 +512,4 @@ func readLeaves(c *secure.Conn, m *manifest.Manifest) error {
 		}
 	}
 	return nil
-}
-
-// preparePartFiles opens (or creates) <final>.p2ppart for every non-empty file and works
-// out which chunks are already on disk by re-hashing them. Empty files are created
-// directly. No state file is kept: the disk is the truth (ADR-0006).
-func preparePartFiles(dest string, m *manifest.Manifest, finals []string) ([]*os.File, [][]byte, error) {
-	parts := make([]*os.File, len(m.Files))
-	have := make([][]byte, len(m.Files))
-	closeAll := func() {
-		for _, p := range parts {
-			if p != nil {
-				p.Close()
-			}
-		}
-	}
-	for i, f := range m.Files {
-		if err := safepath.MkdirAll(dest, filepath.Dir(finals[i])); err != nil {
-			closeAll()
-			return nil, nil, err
-		}
-		have[i] = make([]byte, (len(f.Leaves)+7)/8)
-		if len(f.Leaves) == 0 {
-			e, err := os.OpenFile(finals[i], os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-			if err != nil {
-				closeAll()
-				return nil, nil, err
-			}
-			e.Close()
-			continue
-		}
-		part := finals[i] + partSuffix
-		if st, err := os.Lstat(part); err == nil && !st.Mode().IsRegular() {
-			closeAll()
-			return nil, nil, fmt.Errorf("%s is not a regular file", part)
-		}
-		fh, err := os.OpenFile(part, os.O_RDWR|os.O_CREATE, 0o644)
-		if err != nil {
-			closeAll()
-			return nil, nil, err
-		}
-		parts[i] = fh
-		if err := fh.Truncate(f.Size); err != nil {
-			closeAll()
-			return nil, nil, err
-		}
-		buf := make([]byte, manifest.ChunkSize)
-		for idx, leaf := range f.Leaves {
-			n := manifest.ChunkLen(f.Size, idx)
-			if _, err := fh.ReadAt(buf[:n], int64(idx)*manifest.ChunkSize); err == nil && manifest.LeafHash(buf[:n]) == leaf {
-				have[i][idx/8] |= 1 << (idx % 8)
-			}
-		}
-	}
-	return parts, have, nil
 }

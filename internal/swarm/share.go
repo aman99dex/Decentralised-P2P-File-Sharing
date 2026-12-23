@@ -161,6 +161,9 @@ func NewShare(root string) (*Share, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := safepath.CheckOffer(m.Name, m.Paths()); err != nil {
+		return nil, fmt.Errorf("receivers would refuse this: %w", err)
+	}
 	idx := Index{Name: m.Name}
 	for _, f := range m.Files {
 		idx.Files = append(idx.Files, IndexFile{f.Path, f.Size})

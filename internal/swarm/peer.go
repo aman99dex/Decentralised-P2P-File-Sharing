@@ -13,6 +13,7 @@ import (
 
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/manifest"
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/qtls"
+	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/safepath"
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/secure"
 )
 
@@ -38,6 +39,10 @@ const (
 
 	// DefaultStall is how long we wait for a response before dropping a peer.
 	DefaultStall = 15 * time.Second
+
+	maxServed    = 256             // inbound connections served at once
+	idleTimeout  = 2 * time.Minute // a downloader that neither asks nor reads is dropped
+	limiterBurst = 100 * time.Millisecond
 )
 
 // Server serves shares to anyone who asks for one by root. Whether a peer may read the
@@ -46,6 +51,7 @@ type Server struct {
 	mu     sync.Mutex
 	shares map[[32]byte]*Share
 	limit  *limiter // nil means unlimited
+	active int
 }
 
 func NewServer() *Server { return &Server{shares: map[[32]byte]*Share{}} }
@@ -81,8 +87,10 @@ type limiter struct {
 func (l *limiter) wait(n int) {
 	l.mu.Lock()
 	now := time.Now()
-	if l.next.Before(now) {
-		l.next = now
+	// A sleep always overshoots a little. Letting the schedule lag by up to limiterBurst wins
+	// that time back; resetting to now on every call would run well below the cap.
+	if floor := now.Add(-limiterBurst); l.next.Before(floor) {
+		l.next = floor
 	}
 	l.next = l.next.Add(time.Duration(float64(n) / l.bps * float64(time.Second)))
 	d := time.Until(l.next)
@@ -115,6 +123,17 @@ func (sv *Server) get(root [32]byte) *Share {
 
 // Handle serves one inbound swarm connection until it closes.
 func (sv *Server) Handle(c *quic.Conn) {
+	sv.mu.Lock()
+	full := sv.active >= maxServed
+	if !full {
+		sv.active++
+	}
+	sv.mu.Unlock()
+	if full {
+		c.CloseWithError(1, "too many downloaders")
+		return
+	}
+	defer func() { sv.mu.Lock(); sv.active--; sv.mu.Unlock() }()
 	defer c.CloseWithError(0, "")
 	ctx, cancel := context.WithTimeout(c.Context(), 10*time.Second)
 	st, err := c.AcceptStream(ctx)
@@ -125,7 +144,7 @@ func (sv *Server) Handle(c *quic.Conn) {
 	defer st.Close()
 	var sh *Share
 	for {
-		st.SetReadDeadline(time.Now().Add(2 * time.Minute))
+		st.SetDeadline(time.Now().Add(idleTimeout))
 		f, err := secure.ReadFrame(st)
 		if err != nil || len(f) == 0 {
 			return
@@ -137,7 +156,7 @@ func (sv *Server) Handle(c *quic.Conn) {
 				return
 			}
 			if sh = sv.get([32]byte(f[1:])); sh == nil {
-				secure.WriteFrame(st, append([]byte{respError}, "unknown share"...))
+				_ = secure.WriteFrame(st, append([]byte{respError}, "unknown share"...))
 				return
 			}
 			resp = binary.BigEndian.AppendUint32([]byte{respHello}, uint32(sh.Total()))
@@ -173,6 +192,7 @@ func (sv *Server) Handle(c *quic.Conn) {
 		default:
 			return
 		}
+		st.SetWriteDeadline(time.Now().Add(idleTimeout)) // the throttle may have used up the first one
 		if err := secure.WriteFrame(st, resp); err != nil {
 			return
 		}
@@ -207,7 +227,7 @@ func DialPeer(ctx context.Context, tr *quic.Transport, addrs []string, root [32]
 			out <- res{p, err}
 		}()
 	}
-	var last error = errors.New("no addresses")
+	last := errors.New("no addresses")
 	var won *Peer
 	for range addrs {
 		r := <-out
@@ -249,9 +269,12 @@ func dialOne(ctx context.Context, tr *quic.Transport, addr string, root [32]byte
 		return nil, err
 	}
 	f, err := p.read(respHello)
-	if err != nil || len(f) != 4 {
+	if err == nil && len(f) != 4 {
+		err = errors.New("wrong length")
+	}
+	if err != nil {
 		p.Close()
-		return nil, fmt.Errorf("%s: %v", addr, err)
+		return nil, fmt.Errorf("%s: bad HELLO reply: %w", addr, err)
 	}
 	p.Total = int(binary.BigEndian.Uint32(f))
 	st.SetDeadline(time.Time{})
@@ -270,7 +293,7 @@ func (p *Peer) read(want byte) ([]byte, error) {
 		return nil, errors.New("empty frame")
 	}
 	if f[0] == respError {
-		return nil, errors.New("peer: " + string(f[1:]))
+		return nil, errors.New("peer: " + safepath.Display(string(f[1:])))
 	}
 	if f[0] != want {
 		return nil, fmt.Errorf("unexpected response %q", f[0])

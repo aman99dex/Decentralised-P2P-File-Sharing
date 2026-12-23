@@ -5,10 +5,10 @@ package safepath
 import (
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -17,12 +17,13 @@ const (
 	maxTotal   = 4096
 )
 
-var reserved = map[string]bool{"con": true, "prn": true, "aux": true, "nul": true}
+// Windows device names. The superscript digits count too: COM¹ opens the same device as COM1.
+var reserved = map[string]bool{"con": true, "prn": true, "aux": true, "nul": true, "conin$": true, "conout$": true}
 
 func init() {
-	for i := 1; i <= 9; i++ {
-		reserved[fmt.Sprintf("com%d", i)] = true
-		reserved[fmt.Sprintf("lpt%d", i)] = true
+	for _, d := range "123456789¹²³" {
+		reserved["com"+string(d)] = true
+		reserved["lpt"+string(d)] = true
 	}
 }
 
@@ -48,6 +49,8 @@ func Check(name string) error {
 			return errors.New("colon in name (drive letter or alternate data stream)")
 		case r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0):
 			return errors.New("control character in name")
+		case runtime.GOOS == "windows" && strings.ContainsRune(`<>"|?*`, r):
+			return fmt.Errorf("%q cannot appear in a Windows file name", r)
 		}
 	}
 	for _, seg := range strings.Split(name, "/") {
@@ -60,8 +63,11 @@ func Check(name string) error {
 			return fmt.Errorf("segment %q ends with a dot or space", seg)
 		}
 		stem, _, _ := strings.Cut(seg, ".")
-		if reserved[strings.ToLower(stem)] {
+		if reserved[strings.ToLower(strings.TrimRight(stem, " "))] {
 			return fmt.Errorf("segment %q is a reserved Windows name", seg)
+		}
+		if strings.HasSuffix(strings.ToLower(seg), PartSuffix) {
+			return fmt.Errorf("segment %q is the name of an unfinished download", seg)
 		}
 	}
 	return nil
@@ -100,46 +106,13 @@ func CheckAll(names []string) error {
 }
 
 // Display makes a sender-controlled string safe to print: control characters (including
-// ANSI escape sequences) are replaced.
+// ANSI escape sequences) are replaced, and so are invisible format characters such as
+// U+202E, which would show "gpj.exe" as "exe.jpg".
 func Display(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+		if unicode.Is(unicode.C, r) {
 			return '�'
 		}
 		return r
 	}, s)
-}
-
-// MkdirAll creates dir under dest one component at a time, refusing to pass through a
-// symlink: a planted link would redirect later writes outside dest (ADR-0009). dest itself
-// may be a symlink; that is the user's choice.
-func MkdirAll(dest, dir string) error {
-	if err := os.MkdirAll(dest, 0o755); err != nil {
-		return err
-	}
-	rel, err := filepath.Rel(dest, dir)
-	if err != nil {
-		return err
-	}
-	cur := dest
-	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
-		if seg == "." {
-			continue
-		}
-		cur = filepath.Join(cur, seg)
-		st, err := os.Lstat(cur)
-		if errors.Is(err, fs.ErrNotExist) {
-			if err = os.Mkdir(cur, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if !st.IsDir() {
-			return fmt.Errorf("%s is not a plain directory; refusing to write through it", cur)
-		}
-	}
-	return nil
 }

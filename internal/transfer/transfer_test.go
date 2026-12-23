@@ -76,6 +76,7 @@ type outcome struct {
 	err error
 }
 
+//nolint:staticcheck // two outcomes, not a result and its error
 func run(t *testing.T, src, dest string, confirm func(string, int, int64) bool, prog func(int64)) (sendErr error, got outcome) {
 	t.Helper()
 	m, err := manifest.Scan(src)
@@ -88,8 +89,21 @@ func run(t *testing.T, src, dest string, confirm func(string, int, int64) bool, 
 		res, err := Receive(r, Options{Dest: dest, Confirm: confirm})
 		ch <- outcome{res, err}
 	}()
-	sendErr = Send(s, m, prog)
+	sendErr = Send(s, m, countSent(prog))
 	return sendErr, <-ch
+}
+
+// countSent adapts Send's (done, total) callback to the number of bytes sent in this run.
+func countSent(f func(int64)) func(done, total int64) {
+	first := int64(-1)
+	return func(done, _ int64) {
+		if first < 0 {
+			first = done
+		}
+		if f != nil {
+			f(done - first)
+		}
+	}
 }
 
 func TestRoundTrip(t *testing.T) {
@@ -169,8 +183,7 @@ func TestExistingFileIsNeverOverwritten(t *testing.T) {
 
 // hostile drives the sender side by hand so tests can lie.
 type hostile struct {
-	c     *secure.Conn
-	files []manifest.File
+	c *secure.Conn
 }
 
 func (h *hostile) offer(t *testing.T, name string, files []manifest.File) {
@@ -200,7 +213,7 @@ func TestHostileNamesRejectedBeforeAnyWrite(t *testing.T) {
 		ch := make(chan error, 1)
 		go func() { _, err := Receive(r, Options{Dest: dest, Confirm: yes}); ch <- err }()
 		h := &hostile{c: s}
-		h.offer(t, "x", []manifest.File{fileOf(bad, []byte("pwned"))})
+		h.offer(t, bad, []manifest.File{fileOf(bad, []byte("pwned"))})
 		if err := <-ch; err == nil {
 			t.Errorf("%q accepted", bad)
 		}

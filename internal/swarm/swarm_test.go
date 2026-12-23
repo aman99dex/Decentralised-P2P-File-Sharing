@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -250,7 +251,7 @@ func TestHostileIndexRejectedBeforeAnyWrite(t *testing.T) {
 	for _, name := range []string{"../evil", "/abs", "CON", "a/../../b"} {
 		src := filepath.Join(t.TempDir(), "f")
 		os.WriteFile(src, []byte("hello"), 0o644)
-		sh, err := buildShare(Index{Name: "x", Files: []IndexFile{{name, 5}}}, func(int) string { return src })
+		sh, err := buildShare(Index{Name: name, Files: []IndexFile{{name, 5}}}, func(int) string { return src })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -308,5 +309,65 @@ func TestDownloaderBecomesSeeder(t *testing.T) {
 	checkFiles(t, destB, want)
 	if res.FromPeers[a.addr] == 0 {
 		t.Fatal("nothing came from the first downloader")
+	}
+}
+
+// The prompt shows only the share's name, so its files must live under that name.
+func TestIndexNameMustMatchFiles(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "f")
+	os.WriteFile(src, []byte("hello"), 0o644)
+	sh, err := buildShare(Index{Name: "holiday.jpg", Files: []IndexFile{{".bashrc", 5}}}, func(int) string { return src })
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := newNode(t, true)
+	seed.srv.Add(sh)
+	asked := false
+	_, err = Download(ctxT(t), newNode(t, false).tr, sh.Link, [][]string{{seed.addr}},
+		Options{Dest: t.TempDir(), Confirm: func(string, int, int64) bool { asked = true; return false }})
+	if err == nil || asked {
+		t.Fatalf("a share named holiday.jpg carrying .bashrc reached the prompt (err=%v)", err)
+	}
+}
+
+// Cancelling must stop every worker before Download returns, keep what was verified, and let
+// the next run pick up from there, including the empty file the first run already created.
+func TestCancelThenResume(t *testing.T) {
+	root, want := tree(t, 40)
+	sh, _ := NewShare(root)
+	seed := newNode(t, true)
+	seed.srv.Add(sh)
+	seed.srv.SetUploadLimit(5e6)
+	dest := t.TempDir()
+	ctx, cancel := context.WithCancel(ctxT(t))
+	_, err := Download(ctx, newNode(t, false).tr, sh.Link, [][]string{{seed.addr}},
+		Options{Dest: dest, Confirm: yes, Progress: func(done, total int64) {
+			if done > total/4 {
+				cancel()
+			}
+		}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+	seed.srv.SetUploadLimit(0)
+	res, err := Download(ctxT(t), newNode(t, false).tr, sh.Link, [][]string{{seed.addr}}, Options{Dest: dest, Confirm: yes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkFiles(t, dest, want)
+	if n := res.FromPeers[seed.addr]; n >= 41 {
+		t.Fatalf("resume fetched %d chunks: nothing was kept", n)
+	}
+}
+
+func TestUploadLimitIsReached(t *testing.T) {
+	l := &limiter{bps: 10e6}
+	start := time.Now()
+	for range 80 {
+		l.wait(sealedMax) // 21 MB in all: 2.1 s at the cap
+	}
+	got := 80 * sealedMax / time.Since(start).Seconds() / 1e6
+	if got < 9 || got > 11.5 {
+		t.Fatalf("a 10 MB/s cap gave %.1f MB/s", got)
 	}
 }

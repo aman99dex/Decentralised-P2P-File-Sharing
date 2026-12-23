@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -24,7 +23,7 @@ const (
 	endgameChunks  = 8  // when this few chunks remain, ask every peer for them
 	pickSample     = 64 // eligible chunks examined per pick (approximate rarest-first)
 	maxTotalChunks = manifest.MaxTotalSize / plainChunk
-	partSuffix     = ".p2ppart"
+	partSuffix     = safepath.PartSuffix
 )
 
 // Options configure Download.
@@ -58,12 +57,11 @@ type Result struct {
 var ErrDeclined = errors.New("download declined")
 
 type dl struct {
-	link   Link
-	lay    layout
-	share  *Share
-	files  []*os.File // part files; nil for empty files
-	finals []string
-	opt    Options
+	lay   layout
+	share *Share
+	files []IndexFile
+	dest  *safepath.Dest
+	opt   Options
 
 	mu       sync.Mutex
 	done     []bool
@@ -74,7 +72,11 @@ type dl struct {
 	total    int64
 	fromPeer map[string]int
 	bad      int
-	wake     chan struct{}
+	err      error         // a local failure (disk full), which no other peer can fix
+	over     chan struct{} // closed once nothing is missing, or err is set
+
+	fmu  sync.Mutex
+	open map[int]*os.File // partial files open for writing, by file number
 }
 
 // Download fetches the share named by link from the given providers (each a list of
@@ -153,75 +155,77 @@ func Download(ctx context.Context, tr *quic.Transport, link Link, providers [][]
 	}
 	files := make([]manifest.File, len(idx.Files))
 	names := make([]string, len(idx.Files))
+	var total int64
 	for i, f := range idx.Files {
 		files[i] = manifest.File{Path: f.Path, Size: f.Size}
 		names[i] = f.Path
+		total += f.Size
 	}
 	if err := manifest.CheckSizes(files); err != nil {
 		return nil, err
 	}
-	if err := safepath.CheckAll(names); err != nil {
+	if err := safepath.CheckOffer(idx.Name, names); err != nil {
 		return nil, err
 	}
 	lay := newLayout(nIdx, idx.Files)
 	if lay.total != len(leaves) {
 		return nil, errors.New("index does not match the share's chunk count")
 	}
-	var total int64
 	for _, f := range idx.Files {
-		total += f.Size
+		if err := safepath.Conflict(o.Dest, f.Path, f.Size); err != nil {
+			return nil, err
+		}
 	}
 	if o.Confirm != nil && !o.Confirm(safepath.Display(idx.Name), len(idx.Files), total) {
 		return nil, ErrDeclined
 	}
 
 	// 3. Files on disk, and what we already have (resume by re-encrypting and re-hashing).
-	d := &dl{link: link, lay: lay, opt: o, total: total, fromPeer: map[string]int{},
-		done: make([]bool, lay.total), inflight: make([]int, lay.total), avail: make([]int, lay.total),
-		wake: make(chan struct{}, 1)}
-	d.finals = make([]string, len(idx.Files))
-	d.files = make([]*os.File, len(idx.Files))
-	for i, f := range idx.Files {
-		if d.finals[i], err = safepath.Join(o.Dest, f.Path); err != nil {
-			return nil, err
-		}
-		if _, err := os.Lstat(d.finals[i]); err == nil {
-			return nil, fmt.Errorf("%s already exists; move it away first", safepath.Display(f.Path))
-		}
+	dest, err := safepath.OpenDest(o.Dest)
+	if err != nil {
+		return nil, err
 	}
+	defer dest.Close()
+	d := &dl{lay: lay, files: idx.Files, dest: dest, opt: o, total: total, fromPeer: map[string]int{},
+		done: make([]bool, lay.total), inflight: make([]int, lay.total), avail: make([]int, lay.total),
+		over: make(chan struct{}), open: map[int]*os.File{}}
+	defer d.closeFiles() //nolint:errcheck // the success path checks it below
 	d.share = &Share{Link: link, Index: idx, Leaves: leaves, aead: aead, lay: lay, have: make([]bool, lay.total),
 		path: func(i int) string {
-			if _, err := os.Stat(d.finals[i]); err == nil { // already moved into place
-				return d.finals[i]
+			final := dest.Path(idx.Files[i].Path)
+			if _, err := os.Stat(final); err == nil { // already moved into place
+				return final
 			}
-			return d.finals[i] + partSuffix
+			return final + partSuffix
 		}}
-	d.share.idx, _ = encodeIndex(idx)
-	defer func() {
-		for _, f := range d.files {
-			if f != nil {
-				f.Close()
-			}
-		}
-	}()
-	if err := d.prepare(idx, leaves, aead); err != nil {
+	if d.share.idx, err = encodeIndex(idx); err != nil {
 		return nil, err
+	}
+	inPlace := make([]bool, len(idx.Files))
+	for i, f := range idx.Files {
+		start := lay.start[i]
+		have, done, err := dest.Prepare(f.Path, f.Size, func(ci int, b []byte) bool {
+			return manifest.LeafHash(aead.Seal(nil, nonce(start+ci), b, nil)) == leaves[start+ci]
+		})
+		if err != nil {
+			return nil, err
+		}
+		inPlace[i] = done
+		copy(d.done[start:], have)
 	}
 	for g := 0; g < nIdx; g++ {
 		d.done[g] = true
 	}
+	copy(d.share.have, d.done)
 	for g, c := range d.done {
-		d.share.have[g] = c
-	}
-	for _, c := range d.done {
 		if !c {
 			d.left++
-		}
-	}
-	for g := range d.done {
-		if d.done[g] && g >= nIdx {
+		} else if g >= nIdx {
 			d.doneB += int64(chunkPlainLen(lay, idx.Files, g))
 		}
+	}
+	if d.left == 0 {
+		close(d.over)
 	}
 	if o.Seed != nil {
 		o.Seed.Add(d.share) // stays registered after Download returns; the caller removes it
@@ -259,32 +263,35 @@ func Download(ctx context.Context, tr *quic.Transport, link Link, providers [][]
 	go func() { wg.Wait(); close(finished) }()
 	select {
 	case <-finished:
+	case <-d.over: // do not wait for a slow peer's duplicate of a chunk we already have
 	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
-	d.mu.Lock()
-	left := d.left
-	d.mu.Unlock()
-	if left > 0 {
-		return nil, fmt.Errorf("all providers went away with %d chunks still missing", left)
+	for _, p := range peers {
+		p.Close() // unblocks every worker, so none still writes to a file after we return
+	}
+	<-finished
+	if d.err != nil {
+		return nil, d.err
+	}
+	if d.left > 0 {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("all providers went away with %d chunks still missing", d.left)
 	}
 
 	// 5. Move into place.
+	if err := d.closeFiles(); err != nil {
+		return nil, err
+	}
 	res := &Result{Name: safepath.Display(idx.Name), Total: total, FromPeers: d.fromPeer, BadChunks: d.bad}
-	for i := range idx.Files {
-		if d.files[i] != nil {
-			if err := d.files[i].Close(); err != nil {
-				return nil, err
-			}
-			d.files[i] = nil
-			if _, err := os.Lstat(d.finals[i]); err == nil {
-				return nil, fmt.Errorf("%s appeared during the download", safepath.Display(idx.Files[i].Path))
-			}
-			if err := os.Rename(d.finals[i]+partSuffix, d.finals[i]); err != nil {
+	for i, f := range idx.Files {
+		if !inPlace[i] {
+			if err := dest.Commit(f.Path); err != nil {
 				return nil, err
 			}
 		}
-		res.Files = append(res.Files, d.finals[i])
+		res.Files = append(res.Files, dest.Path(f.Path))
 	}
 	return res, nil
 }
@@ -314,13 +321,13 @@ func dialAll(ctx context.Context, tr *quic.Transport, root [32]byte, providers [
 }
 
 func fetchLeaves(peers []*Peer, root [32]byte) ([]manifest.Hash, error) {
-	var lastErr error = errors.New("no peers")
+	lastErr := errors.New("no peers")
 	for _, p := range peers {
 		if p.Total < 1 || p.Total > maxTotalChunks+1<<20 {
 			lastErr = errors.New("provider reports an implausible chunk count")
 			continue
 		}
-		leaves := make([]manifest.Hash, 0, p.Total)
+		leaves := make([]manifest.Hash, 0, min(p.Total, maxLeavesPerReq)) // grows as hashes arrive, not on the peer's word
 		for len(leaves) < p.Total {
 			n := min(maxLeavesPerReq, p.Total-len(leaves))
 			l, err := p.Leaves(len(leaves), n)
@@ -340,47 +347,6 @@ func fetchLeaves(peers []*Peer, root [32]byte) ([]manifest.Hash, error) {
 		return leaves, nil
 	}
 	return nil, lastErr
-}
-
-// prepare creates or reopens each file's .part file and marks the chunks already on disk
-// (found by sealing the plaintext and comparing against the leaf, so nothing can be stale).
-func (d *dl) prepare(idx Index, leaves []manifest.Hash, aead cipher.AEAD) error {
-	for i, f := range idx.Files {
-		if err := safepath.MkdirAll(d.opt.Dest, filepath.Dir(d.finals[i])); err != nil {
-			return err
-		}
-		n := manifest.NumChunks(f.Size)
-		if n == 0 {
-			e, err := os.OpenFile(d.finals[i], os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-			if err != nil {
-				return err
-			}
-			e.Close()
-			continue
-		}
-		part := d.finals[i] + partSuffix
-		if st, err := os.Lstat(part); err == nil && !st.Mode().IsRegular() {
-			return fmt.Errorf("%s is not a regular file", part)
-		}
-		fh, err := os.OpenFile(part, os.O_RDWR|os.O_CREATE, 0o644)
-		if err != nil {
-			return err
-		}
-		d.files[i] = fh
-		if err := fh.Truncate(f.Size); err != nil {
-			return err
-		}
-		buf := make([]byte, plainChunk)
-		for ci := 0; ci < n; ci++ {
-			g := d.lay.start[i] + ci
-			l := manifest.ChunkLen(f.Size, ci)
-			if _, err := fh.ReadAt(buf[:l], int64(ci)*plainChunk); err == nil &&
-				manifest.LeafHash(aead.Seal(nil, nonce(g), buf[:l], nil)) == leaves[g] {
-				d.done[g] = true
-			}
-		}
-	}
-	return nil
 }
 
 // pick chooses the next chunk to request from a peer, or -1. It prefers chunks few peers
@@ -478,7 +444,7 @@ func (d *dl) worker(ctx context.Context, p *Peer, have []bool, leaves []manifest
 			return // a bad chunk: drop the peer
 		}
 		pt, err := aead.Open(nil, nonce(g), ct, nil)
-		if err != nil || len(pt) != chunkPlainLen(d.lay, d.share.Index.Files, g) {
+		if err != nil || len(pt) != chunkPlainLen(d.lay, d.files, g) {
 			return
 		}
 		if !d.store(p.Addr, g, pt) {
@@ -511,7 +477,13 @@ func (d *dl) store(addr string, g int, pt []byte) bool {
 		return true
 	}
 	d.mu.Unlock()
-	if _, err := d.files[fi].WriteAt(pt, int64(ci)*plainChunk); err != nil {
+	if err := d.write(fi, pt, int64(ci)*plainChunk); err != nil {
+		d.mu.Lock()
+		if d.err == nil && d.left > 0 {
+			d.err = err
+			close(d.over)
+		}
+		d.mu.Unlock()
 		return false
 	}
 	d.mu.Lock()
@@ -521,11 +493,59 @@ func (d *dl) store(addr string, g int, pt []byte) bool {
 		d.doneB += int64(len(pt))
 		d.fromPeer[addr]++
 		d.share.mark(g)
+		if d.left == 0 && d.err == nil {
+			close(d.over)
+		}
 	}
-	done, total := d.doneB, d.total
-	d.mu.Unlock()
 	if d.opt.Progress != nil {
-		d.opt.Progress(done, total)
+		d.opt.Progress(d.doneB, d.total) // under the lock: callers need not be safe for concurrent use
 	}
+	d.mu.Unlock()
 	return true
+}
+
+// maxOpen is how many partial files are held open at once. A share may have far more files
+// than a process may have descriptors, and chunks of all of them arrive in any order. Opening
+// the file for every chunk is not an option either: on Windows each close after a write makes
+// the virus scanner read the file again, which made downloads 20 times slower.
+const maxOpen = 64
+
+// write stores one verified chunk.
+// ponytail: one lock around all disk writes; they go to the page cache, far faster than any peer.
+func (d *dl) write(fi int, b []byte, off int64) error {
+	d.fmu.Lock()
+	defer d.fmu.Unlock()
+	f := d.open[fi]
+	if f == nil {
+		if len(d.open) >= maxOpen {
+			for i, old := range d.open { // any one will do
+				delete(d.open, i)
+				if err := old.Close(); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		var err error
+		if f, err = d.dest.OpenPart(d.files[fi].Path); err != nil {
+			return err
+		}
+		d.open[fi] = f
+	}
+	_, err := f.WriteAt(b, off)
+	return err
+}
+
+// closeFiles closes every open partial file and returns the first error, since a full disk
+// may only show up on close.
+func (d *dl) closeFiles() (err error) {
+	d.fmu.Lock()
+	defer d.fmu.Unlock()
+	for i, f := range d.open {
+		if e := f.Close(); err == nil {
+			err = e
+		}
+		delete(d.open, i)
+	}
+	return err
 }

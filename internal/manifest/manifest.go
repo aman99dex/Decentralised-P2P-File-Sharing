@@ -194,6 +194,15 @@ func (m *Manifest) FullPath(i int) string {
 	return filepath.Join(m.dir, filepath.FromSlash(m.Files[i].Path))
 }
 
+// Paths lists every file's wire name.
+func (m *Manifest) Paths() []string {
+	out := make([]string, len(m.Files))
+	for i, f := range m.Files {
+		out[i] = f.Path
+	}
+	return out
+}
+
 // Total is the sum of all file sizes.
 func (m *Manifest) Total() (n int64) {
 	for _, f := range m.Files {

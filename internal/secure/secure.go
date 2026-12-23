@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -47,7 +48,7 @@ func ReadFrame(r io.Reader) ([]byte, error) {
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r, buf); err != nil {
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
 		return nil, err
@@ -65,6 +66,15 @@ type Conn struct {
 	recvCtr uint64
 	gotEnd  bool
 	sentEnd bool
+	out     []byte // reused frame buffer: a transfer writes thousands of 256 KiB records
+}
+
+// SetDeadline bounds the reads and writes under way and to come, when the stream underneath
+// supports it (every real one does). The zero time removes the bound.
+func (c *Conn) SetDeadline(t time.Time) {
+	if d, ok := c.rw.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = d.SetDeadline(t) // fails only on a closed stream, which the next read reports
+	}
 }
 
 // New derives per-direction, per-path keys from the PAKE secret ke:
@@ -108,14 +118,18 @@ func (c *Conn) WriteMsg(typ byte, payload []byte) error {
 	if len(payload) > MaxPayload {
 		return fmt.Errorf("secure: payload of %d bytes exceeds %d", len(payload), MaxPayload)
 	}
-	plain := append([]byte{typ}, payload...)
-	aad := binary.BigEndian.AppendUint32(nil, uint32(len(plain)+chacha20poly1305.Overhead))
-	ct := c.send.Seal(nil, nonce(c.sendCtr), plain, aad)
+	// Build length ‖ type ‖ payload in one buffer and seal it in place.
+	n := 1 + len(payload) + chacha20poly1305.Overhead
+	c.out = binary.BigEndian.AppendUint32(c.out[:0], uint32(n))
+	c.out = append(append(c.out, typ), payload...)
+	aad := [4]byte(c.out[:4])
+	c.out = c.send.Seal(c.out[:4], nonce(c.sendCtr), c.out[4:], aad[:])
 	c.sendCtr++
 	if typ == TypeEnd {
 		c.sentEnd = true
 	}
-	return WriteFrame(c.rw, ct)
+	_, err := c.rw.Write(c.out)
+	return err
 }
 
 // ReadMsg receives and authenticates one record. After the peer's END it returns io.EOF;
@@ -127,13 +141,13 @@ func (c *Conn) ReadMsg() (typ byte, payload []byte, err error) {
 	}
 	ct, err := ReadFrame(c.rw)
 	if err != nil {
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF // closed without END
 		}
 		return 0, nil, err
 	}
 	aad := binary.BigEndian.AppendUint32(nil, uint32(len(ct)))
-	plain, err := c.recv.Open(nil, nonce(c.recvCtr), ct, aad)
+	plain, err := c.recv.Open(ct[:0], nonce(c.recvCtr), ct, aad)
 	if err != nil || len(plain) == 0 {
 		return 0, nil, errors.New("secure: record failed authentication")
 	}
