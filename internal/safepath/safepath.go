@@ -66,8 +66,8 @@ func Check(name string) error {
 		if reserved[strings.ToLower(strings.TrimRight(stem, " "))] {
 			return fmt.Errorf("segment %q is a reserved Windows name", seg)
 		}
-		if strings.HasSuffix(strings.ToLower(seg), PartSuffix) {
-			return fmt.Errorf("segment %q is the name of an unfinished download", seg)
+		if l := strings.ToLower(seg); strings.HasSuffix(l, PartSuffix) || strings.HasSuffix(l, lockSuffix) {
+			return fmt.Errorf("segment %q is a name p2p uses for unfinished downloads", seg)
 		}
 	}
 	return nil

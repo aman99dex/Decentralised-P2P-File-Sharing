@@ -294,7 +294,7 @@ func Receive(c *secure.Conn, o Options) (*Result, error) {
 	if err := readLeaves(c, m); err != nil {
 		return nil, fail(c, err)
 	}
-	dest, err := safepath.OpenDest(o.Dest)
+	dest, err := safepath.OpenDest(o.Dest, m.Name)
 	if err != nil {
 		return nil, fail(c, err)
 	}
