@@ -4,6 +4,11 @@ The intent is in `docs/intent/p2p-share.md`, the evidence in `docs/research/`, a
 reasoning behind each decision in `docs/adr/`. This file says **what** we build and **in what
 order**.
 
+> **This is the plan, written before the code.** Where the build went another way, the ADRs are
+> right: the path is chosen before the transfer and never migrates (ADR-0010); on a LAN the peers use
+> our own multicast question, not mDNS (ADR-0013); writes go through `os.Root` (ADR-0009). No public
+> relay and no release exist. What is built is in `docs/PROGRESS.md`.
+
 ## 1. The product in one screen
 
 ```
