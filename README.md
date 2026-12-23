@@ -1,4 +1,4 @@
-# p2p
+# p2p: encrypted peer-to-peer file transfer from the command line, in Go
 
 Send files directly between two computers, end-to-end encrypted, with no account and no
 server that can read your data.
@@ -43,3 +43,7 @@ genuinely decentralised design. Compare the two in
 ## License
 
 MIT
+
+## Related projects
+
+- [relaymesh](https://github.com/aman99dex/relaymesh): encrypted Android messenger over a Bluetooth mesh
