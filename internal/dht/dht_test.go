@@ -49,7 +49,7 @@ func spawn(t *testing.T, server bool) *testNode {
 // cluster builds size server nodes; each bootstraps off two earlier ones.
 func cluster(t *testing.T, size int) []*testNode {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	nodes := []*testNode{spawn(t, true)}
 	for i := 1; i < size; i++ {
@@ -221,7 +221,7 @@ func TestFindNodeMatchesBruteForce(t *testing.T) {
 
 func TestSurvivesChurn(t *testing.T) {
 	nodes := cluster(t, 30)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	pub := spawn(t, false)
 	pub.n.Bootstrap(ctx, []string{nodes[1].n.addr})

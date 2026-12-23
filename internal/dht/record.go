@@ -83,8 +83,9 @@ func (r *Record) Verify(now time.Time) error {
 
 // store holds the records this node is responsible for.
 type store struct {
-	mu   sync.Mutex
-	recs map[[32]byte]map[string]Record // key → publisher pubkey → newest record
+	mu    sync.Mutex
+	recs  map[[32]byte]map[string]Record // key → publisher pubkey → newest record
+	swept time.Time
 }
 
 func newStore() *store { return &store{recs: map[[32]byte]map[string]Record{}} }
@@ -100,6 +101,9 @@ func (s *store) put(r Record, now time.Time) error {
 	defer s.mu.Unlock()
 	m := s.recs[key]
 	if m == nil {
+		if len(s.recs) >= maxKeys {
+			s.sweep(now)
+		}
 		if len(s.recs) >= maxKeys {
 			return errors.New("store full")
 		}
@@ -125,6 +129,25 @@ func (s *store) put(r Record, now time.Time) error {
 	}
 	m[string(r.Pub)] = r
 	return nil
+}
+
+// sweep forgets expired records, at most once a second so that a full store does not turn
+// every request into a walk over all of it.
+func (s *store) sweep(now time.Time) {
+	if now.Sub(s.swept) < time.Second {
+		return
+	}
+	s.swept = now
+	for k, m := range s.recs {
+		for p, r := range m {
+			if !time.Unix(r.Expiry, 0).After(now) {
+				delete(m, p)
+			}
+		}
+		if len(m) == 0 {
+			delete(s.recs, k)
+		}
+	}
 }
 
 // get returns the live records under key.

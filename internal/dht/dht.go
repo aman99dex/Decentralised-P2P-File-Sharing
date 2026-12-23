@@ -12,6 +12,7 @@
 package dht
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -19,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"sync"
 	"time"
 
@@ -33,7 +35,9 @@ const ALPN = "p2p/1-dht"
 
 const (
 	rpcTimeout = 3 * time.Second
-	replicas   = 8 // how many of the closest nodes a record is stored on
+	replicas   = 8   // how many of the closest nodes a record is stored on
+	maxRounds  = 40  // a lookup over a million honest nodes needs about 20; hostile ones could go on for ever
+	maxConns   = 256 // pooled outbound connections
 )
 
 type request struct {
@@ -46,7 +50,7 @@ type request struct {
 
 type response struct {
 	Pub     []byte    `json:"pub"`
-	Proof   []byte    `json:"proof"` // ed25519 over "p2p/dht/1 resp" ‖ nonce
+	Proof   []byte    `json:"proof"` // ed25519 over proofMsg
 	Nodes   []Contact `json:"nodes,omitempty"`
 	Records []Record  `json:"records,omitempty"`
 	Err     string    `json:"err,omitempty"`
@@ -154,17 +158,28 @@ func (n *Node) serveStream(c *quic.Conn, st *quic.Stream) {
 	if json.Unmarshal(b, &req) != nil || len(req.Nonce) < 16 || len(req.Nonce) > 64 {
 		return
 	}
-	resp := response{Pub: n.pub, Proof: ed25519.Sign(n.priv, proofMsg(req.Nonce)), Observed: c.RemoteAddr().String()}
+	resp := response{Pub: n.pub, Proof: ed25519.Sign(n.priv, proofMsg(c, req.Nonce)), Observed: c.RemoteAddr().String()}
 	if n.addr == "" {
 		resp.Err = "not a server" // client-mode nodes do not serve
 	} else {
 		n.handle(&req, &resp, c)
 	}
 	out, _ := json.Marshal(resp)
-	secure.WriteFrame(st, out)
+	_ = secure.WriteFrame(st, out) // the requester times out and asks another node
 }
 
-func proofMsg(nonce []byte) []byte { return append([]byte("p2p/dht/1 resp"), nonce...) }
+// proofMsg is what a responder signs: the requester's nonce and a value exported from this
+// very TLS connection (RFC 5705). The nonce alone is not enough: a node in the middle could
+// forward it to the real owner of a key, hand back that signature, and be filed under the
+// owner's ID. The exported value differs on each connection, so a forwarded proof is useless.
+func proofMsg(c *quic.Conn, nonce []byte) []byte {
+	cs := c.ConnectionState().TLS
+	ekm, err := cs.ExportKeyingMaterial("EXPORTER-p2p-dht-proof", nil, 32)
+	if err != nil {
+		ekm = nil // cannot happen on TLS 1.3, which QUIC requires; peers that disagree simply fail
+	}
+	return append(append([]byte("p2p/dht/1 resp"), ekm...), nonce...)
+}
 
 func (n *Node) handle(req *request, resp *response, c *quic.Conn) {
 	if req.From != nil {
@@ -214,7 +229,7 @@ func (n *Node) verifyLater(c Contact, from *quic.Conn) {
 		if host, _, err := net.SplitHostPort(c.Addr); err != nil || host == "" {
 			return
 		}
-		n.rpc(ctx, c, request{Op: "ping"}) // success inserts it
+		_, _ = n.rpc(ctx, c, request{Op: "ping"}) // success inserts it; failure changes nothing
 	}()
 }
 
@@ -229,7 +244,7 @@ func (n *Node) rpc(ctx context.Context, to Contact, req request) (*response, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	defer cancel()
-	st, err := n.openStream(ctx, to.Addr)
+	c, st, err := n.openStream(ctx, to.Addr)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +264,7 @@ func (n *Node) rpc(ctx context.Context, to Contact, req request) (*response, err
 	if err := json.Unmarshal(rb, &resp); err != nil {
 		return nil, err
 	}
-	if len(resp.Pub) != ed25519.PublicKeySize || !ed25519.Verify(resp.Pub, proofMsg(req.Nonce), resp.Proof) {
+	if len(resp.Pub) != ed25519.PublicKeySize || !ed25519.Verify(resp.Pub, proofMsg(c, req.Nonce), resp.Proof) {
 		return nil, errors.New("responder failed to prove its identity")
 	}
 	if len(to.Pub) > 0 && IDOf(resp.Pub) != IDOf(to.Pub) {
@@ -282,19 +297,19 @@ func (n *Node) admit(c Contact) {
 	}()
 }
 
-func (n *Node) openStream(ctx context.Context, addr string) (*quic.Stream, error) {
+func (n *Node) openStream(ctx context.Context, addr string) (*quic.Conn, *quic.Stream, error) {
 	for attempt := 0; ; attempt++ {
 		c, err := n.conn(ctx, addr)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		st, err := c.OpenStreamSync(ctx)
 		if err == nil {
-			return st, nil
+			return c, st, nil
 		}
 		n.drop(addr, c)
 		if attempt == 1 {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 }
@@ -320,8 +335,21 @@ func (n *Node) conn(ctx context.Context, addr string) (*quic.Conn, error) {
 		c.CloseWithError(0, "")
 		return old, nil
 	}
+	// Anyone can make a server dial them (verifyLater), so the pool needs a bound. An evicted
+	// connection that was still in use costs its RPC one retry.
+	var evicted *quic.Conn
+	if len(n.conns) >= maxConns {
+		for a, old := range n.conns {
+			evicted = old
+			delete(n.conns, a)
+			break
+		}
+	}
 	n.conns[addr] = c
 	n.mu.Unlock()
+	if evicted != nil {
+		evicted.CloseWithError(0, "")
+	}
 	return c, nil
 }
 
@@ -366,6 +394,7 @@ type Stats struct{ Rounds, RPCs int }
 
 type cand struct {
 	c       Contact
+	id      ID
 	queried bool
 	failed  bool
 }
@@ -382,7 +411,7 @@ func (n *Node) lookup(ctx context.Context, target ID, wantValue bool) ([]Contact
 			return
 		}
 		if _, ok := list[id]; !ok {
-			list[id] = &cand{c: c}
+			list[id] = &cand{c: c, id: id}
 		}
 	}
 	for _, c := range n.table.closest(target, K) {
@@ -392,7 +421,7 @@ func (n *Node) lookup(ctx context.Context, target ID, wantValue bool) ([]Contact
 	if wantValue {
 		op = "find_value"
 	}
-	for ctx.Err() == nil {
+	for ctx.Err() == nil && st.Rounds < maxRounds {
 		// The K closest live candidates; ask any of them we have not yet asked.
 		sorted := sortedCands(list, target)
 		var batch []*cand
@@ -434,8 +463,14 @@ func (n *Node) lookup(ctx context.Context, target ID, wantValue bool) ([]Contact
 				n.table.remove(r.c.c)
 				continue
 			}
-			found = append(found, r.resp.Records...)
-			for _, nc := range r.resp.Nodes {
+			// An honest answer has at most maxPerKey records and K nodes. A longer one is an
+			// attempt to make us verify and sort junk.
+			for _, rec := range r.resp.Records[:min(len(r.resp.Records), maxPerKey)] {
+				if bytes.Equal(rec.Key, target[:]) && rec.Verify(time.Now()) == nil {
+					found = append(found, rec)
+				}
+			}
+			for _, nc := range r.resp.Nodes[:min(len(r.resp.Nodes), K)] {
 				add(nc)
 			}
 		}
@@ -459,12 +494,7 @@ func sortedCands(m map[ID]*cand, target ID) []*cand {
 	for _, c := range m {
 		s = append(s, c)
 	}
-	// insertion sort: lists are small (a few dozen)
-	for i := 1; i < len(s); i++ {
-		for j := i; j > 0 && closer(target, s[j].c.id(), s[j-1].c.id()); j-- {
-			s[j], s[j-1] = s[j-1], s[j]
-		}
-	}
+	sort.Slice(s, func(i, j int) bool { return closer(target, s[i].id, s[j].id) })
 	return s
 }
 
@@ -472,7 +502,7 @@ func dedupe(rs []Record) []Record {
 	seen := map[string]bool{}
 	var out []Record
 	for _, r := range rs {
-		if k := string(r.Pub) + fmt.Sprint(r.Seq); !seen[k] && r.Verify(time.Now()) == nil {
+		if k := string(r.Pub) + fmt.Sprint(r.Seq); !seen[k] {
 			seen[k] = true
 			out = append(out, r)
 		}
