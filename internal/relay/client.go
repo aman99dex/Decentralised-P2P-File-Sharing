@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -29,14 +28,20 @@ func dial(ctx context.Context, tr *quic.Transport, addr string) (*quic.Conn, err
 	if tr == nil {
 		return quic.DialAddr(ctx, addr, qtls.Client(ALPN), qtls.Config())
 	}
-	ua, err := net.ResolveUDPAddr("udp", addr)
+	ua, err := qtls.Resolve(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 	return tr.Dial(ctx, ua, qtls.Client(ALPN), qtls.Config())
 }
 
+// answerTimeout covers a whole request: name lookup, dial, and the relay's first reply. In DHT mode
+// the relay's address comes from a record anyone can forge, so a silent one must not hold us up.
+const answerTimeout = 10 * time.Second
+
 func request1(ctx context.Context, tr *quic.Transport, addr string, req request) (*Stream, reply, error) {
+	ctx, cancel := context.WithTimeout(ctx, answerTimeout)
+	defer cancel()
 	conn, err := dial(ctx, tr, addr)
 	if err != nil {
 		return nil, reply{}, fmt.Errorf("cannot reach relay %s: %w", addr, err)
@@ -47,13 +52,16 @@ func request1(ctx context.Context, tr *quic.Transport, addr string, req request)
 		return nil, reply{}, err
 	}
 	s := qtls.NewStream(conn, st)
-	if err := writeJSON(s, req); err != nil {
-		s.Close()
-		return nil, reply{}, err
+	stop := context.AfterFunc(ctx, s.Abort)
+	var rep reply
+	if err = writeJSON(s, req); err == nil {
+		rep, err = readReply(ctx, s)
 	}
-	rep, err := readReply(ctx, s)
+	if !stop() { // the time ran out, and the connection is gone
+		return nil, reply{}, fmt.Errorf("relay %s did not answer: %w", addr, ctx.Err())
+	}
 	if err != nil {
-		s.Close()
+		s.Abort()
 		return nil, reply{}, err
 	}
 	s.Observed = rep.Observed

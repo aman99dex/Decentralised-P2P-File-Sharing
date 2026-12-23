@@ -21,6 +21,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/dht"
+	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/qtls"
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/relay"
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/session"
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/wordcode"
@@ -41,9 +42,7 @@ func dhtRelay(t *testing.T, ctx context.Context) string {
 	return addr
 }
 
-// forge publishes n records for nameplate that lead to the attacker's relay, where each one runs
-// a full PAKE with a guess at the words. It returns the count of guesses that got an answer.
-func forge(t *testing.T, ctx context.Context, boot, nameplate string, n int) *atomic.Int32 {
+func dhtClient(t *testing.T, ctx context.Context, boot string) *dht.Node {
 	t.Helper()
 	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -58,6 +57,25 @@ func forge(t *testing.T, ctx context.Context, boot, nameplate string, n int) *at
 	if err := node.Bootstrap(ctx, []string{boot}); err != nil {
 		t.Fatal(err)
 	}
+	return node
+}
+
+// plant publishes a record that says the sender of nameplate is waiting at relayAddr.
+func plant(t *testing.T, ctx context.Context, node *dht.Node, nameplate, relayAddr string, seq uint64) ed25519.PublicKey {
+	t.Helper()
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	val, _ := json.Marshal(map[string]string{"relay": relayAddr})
+	if _, err := node.Publish(ctx, dht.NewRecord(priv, dht.RendezvousKey(nameplate), val, seq, dht.MaxTTL)); err != nil {
+		t.Fatal(err)
+	}
+	return pub
+}
+
+// forge publishes n records for nameplate that lead to the attacker's relay, where each one runs
+// a full PAKE with a guess at the words. It returns the count of guesses that got an answer.
+func forge(t *testing.T, ctx context.Context, boot, nameplate string, n int) *atomic.Int32 {
+	t.Helper()
+	node := dhtClient(t, ctx, boot)
 	guesses := new(atomic.Int32)
 	for i := range n {
 		cfg := relay.DefaultConfig("127.0.0.1:0")
@@ -71,12 +89,8 @@ func forge(t *testing.T, ctx context.Context, boot, nameplate string, n int) *at
 		if err != nil {
 			t.Fatal(err)
 		}
-		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-		val, _ := json.Marshal(map[string]string{"relay": evil.Addr().String()})
 		// A high sequence number used to put a record at the front of the queue.
-		if _, err := node.Publish(ctx, dht.NewRecord(priv, dht.RendezvousKey(nameplate), val, uint64(1000+i), dht.MaxTTL)); err != nil {
-			t.Fatal(err)
-		}
+		pub := plant(t, ctx, node, nameplate, evil.Addr().String(), uint64(1000+i))
 		go func() {
 			st, err := p.Wait(ctx)
 			if err != nil {
@@ -107,8 +121,34 @@ func TestForgedRecordsGetFewGuesses(t *testing.T) {
 	}
 }
 
-// One or two forgers must not be able to block an honest sender.
+// Two forged records must not keep the receiver from an honest sender, whether they lead to someone
+// who guesses at the words or to a relay that never answers.
 func TestTwoForgedRecordsDoNotBlockTheSender(t *testing.T) {
+	t.Run("guessing", func(t *testing.T) {
+		withForgers(t, func(ctx context.Context, boot, nameplate string) { forge(t, ctx, boot, nameplate, 2) })
+	})
+	t.Run("silent", func(t *testing.T) {
+		withForgers(t, func(ctx context.Context, boot, nameplate string) {
+			conf, err := qtls.Server(relay.ALPN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ln, err := quic.ListenAddr("127.0.0.1:0", conf, qtls.Config())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { ln.Close() })
+			node := dhtClient(t, ctx, boot)
+			for range 2 {
+				plant(t, ctx, node, nameplate, ln.Addr().String(), 1)
+			}
+		})
+	})
+}
+
+// withForgers sends a file, lets plant add records under the same nameplate, and receives it.
+func withForgers(t *testing.T, plant func(ctx context.Context, boot, nameplate string)) {
+	t.Helper()
 	t.Setenv("P2P_CODE", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -127,7 +167,7 @@ func TestTwoForgedRecordsDoNotBlockTheSender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	forge(t, ctx, boot, nameplate, 2)
+	plant(ctx, boot, nameplate)
 	dest := t.TempDir()
 	var out, errOut bytes.Buffer
 	if rc := run(ctx, []string{"receive", "--yes", "--bootstrap", boot, "--dest", dest}, strings.NewReader(code+"\n"), &out, &errOut); rc != 0 {

@@ -355,7 +355,7 @@ func (n *Node) conn(ctx context.Context, addr string) (*quic.Conn, error) {
 	if c != nil && c.Context().Err() == nil {
 		return c, nil
 	}
-	ua, err := net.ResolveUDPAddr("udp", addr)
+	ua, err := qtls.Resolve(ctx, addr)
 	if err != nil {
 		return nil, err
 	}

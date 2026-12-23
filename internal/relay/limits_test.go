@@ -3,10 +3,15 @@ package relay
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/qtls"
 )
 
 // pair starts a relay with cfg changed by tweak and returns a sender's and a receiver's stream.
@@ -106,5 +111,40 @@ func TestConnectionLimit(t *testing.T) {
 	defer p.Close()
 	if _, err := Allocate(ctx, nil, srv.Addr().String()); err == nil {
 		t.Fatal("a second connection was admitted")
+	}
+}
+
+// silent runs a server that takes connections as a relay does and never says anything.
+func silent(t *testing.T) string {
+	t.Helper()
+	conf, err := qtls.Server(ALPN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := quic.ListenAddr("127.0.0.1:0", conf, qtls.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return ln.Addr().String()
+}
+
+// Keep-alives hold the connection to a silent relay open for ever, so the wait needs its own end.
+func TestSilentRelay(t *testing.T) {
+	t.Parallel()
+	addr := silent(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := Claim(ctx, nil, addr, "424242"); err == nil || ctx.Err() != nil {
+		t.Fatalf("still waiting after %v (%v)", time.Since(start), err)
+	}
+
+	ctx, cancel = context.WithCancel(context.Background())
+	time.AfterFunc(300*time.Millisecond, cancel)
+	start = time.Now()
+	_, err := Claim(ctx, nil, addr, "424242")
+	if el := time.Since(start); !errors.Is(err, context.Canceled) || el > 3*time.Second {
+		t.Fatalf("Ctrl-C took %v (%v)", el, err)
 	}
 }

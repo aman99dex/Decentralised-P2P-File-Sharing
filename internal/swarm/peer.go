@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"net"
 	"sync"
 	"time"
 
@@ -248,7 +247,7 @@ func DialPeer(ctx context.Context, tr *quic.Transport, addrs []string, root [32]
 }
 
 func dialOne(ctx context.Context, tr *quic.Transport, addr string, root [32]byte) (*Peer, error) {
-	ua, err := net.ResolveUDPAddr("udp", addr)
+	ua, err := qtls.Resolve(ctx, addr)
 	if err != nil {
 		return nil, err
 	}

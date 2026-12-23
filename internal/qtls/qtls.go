@@ -4,6 +4,7 @@
 package qtls
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -11,6 +12,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"math/big"
+	"net"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -59,4 +61,29 @@ func Config() *quic.Config {
 		MaxConnectionReceiveWindow: 64 << 20,
 		MaxIncomingUniStreams:      -1, // no protocol here uses them
 	}
+}
+
+// Resolve is net.ResolveUDPAddr with a context. Addresses come from strangers' DHT records, and
+// a name whose server never answers must not outlast the caller's deadline.
+func Resolve(ctx context.Context, addr string) (*net.UDPAddr, error) {
+	host, service, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	port, err := net.DefaultResolver.LookupPort(ctx, "udp", service)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	best := ips[0]
+	for _, ip := range ips {
+		if ip.IP.To4() != nil { // IPv4 first, as net.ResolveUDPAddr does
+			best = ip
+			break
+		}
+	}
+	return &net.UDPAddr{IP: best.IP, Port: port, Zone: best.Zone}, nil
 }
