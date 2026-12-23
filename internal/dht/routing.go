@@ -56,6 +56,8 @@ func bucketIndex(a, b ID) int {
 type Contact struct {
 	Pub  []byte `json:"pub"`
 	Addr string `json:"addr"` // host:port, UDP
+
+	remote string // the ip:port it answered from; Addr may be a hostname, and is the node's own claim
 }
 
 func (c Contact) id() ID { return IDOf(c.Pub) }
@@ -86,11 +88,15 @@ func (t *table) seen(c Contact) (oldest *Contact) {
 	b := &t.buckets[bucketIndex(t.self, id)]
 	for i, e := range *b {
 		if e.id() == id {
-			*b = append(append((*b)[:i:i], (*b)[i+1:]...), Contact{Pub: e.Pub, Addr: c.Addr})
+			rest := append((*b)[:i:i], (*b)[i+1:]...)
+			if t.crowded(rest, c) { // it moved into a subnet that is already full: keep the old entry
+				return nil
+			}
+			*b = append(rest, c)
 			return nil
 		}
 	}
-	if t.maxSubnet > 0 && sameSubnet(*b, c.Addr) >= t.maxSubnet {
+	if t.crowded(*b, c) {
 		return nil
 	}
 	if len(*b) < K {
@@ -145,18 +151,19 @@ func (t *table) size() int {
 	return n
 }
 
-func sameSubnet(b []Contact, addr string) int {
-	key := subnet24(addr)
-	if key == "" {
-		return 0
+// crowded reports whether b already holds as many contacts from c's subnet as we allow. It
+// goes by the address the node answered from: by name, one host could be any number of nodes.
+func (t *table) crowded(b []Contact, c Contact) bool {
+	if t.maxSubnet == 0 {
+		return false
 	}
-	n := 0
-	for _, c := range b {
-		if subnet24(c.Addr) == key {
+	key, n := subnet24(c.remote), 0
+	for _, o := range b {
+		if subnet24(o.remote) == key {
 			n++
 		}
 	}
-	return n
+	return n >= t.maxSubnet
 }
 
 func subnet24(addr string) string {

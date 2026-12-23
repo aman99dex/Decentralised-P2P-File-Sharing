@@ -43,7 +43,7 @@ const (
 type request struct {
 	Op     string   `json:"op"` // ping | find_node | find_value | store
 	Nonce  []byte   `json:"nonce"`
-	From   *Contact `json:"from,omitempty"` // set only by server-mode nodes
+	From   *Contact `json:"from,omitempty"` // set only by server-mode nodes, and never on a ping
 	Target []byte   `json:"target,omitempty"`
 	Rec    *Record  `json:"rec,omitempty"`
 }
@@ -68,11 +68,20 @@ type Node struct {
 	table *table
 	store *store
 
-	mu       sync.Mutex
-	observed string // our public address as the last server saw it
-	conns    map[string]*quic.Conn
-	probe    chan struct{} // bounds concurrent "is this inbound requester real?" pings
+	mu     sync.Mutex
+	echoes []echo // what each server says our public address is, in the order they first answered
+	conns  map[string]*quic.Conn
+	probe  chan struct{} // bounds concurrent "is this inbound requester real?" pings
 }
+
+// echo is one server's report of our public address.
+type echo struct {
+	from ID
+	addr string
+}
+
+// maxEchoes is how many servers get a say in what our address is.
+const maxEchoes = 32
 
 // Options configure New.
 type Options struct {
@@ -98,11 +107,36 @@ func New(tr *quic.Transport, o Options) (*Node, error) {
 	return n, nil
 }
 
-// Observed is our public address as DHT servers see it (empty until one has answered).
-func (n *Node) Observed() string {
+// Observed is our public address as most DHT servers see it (empty until one has answered).
+// One vote per server, so a single liar cannot redirect the addresses we announce. A tie goes
+// to whoever answered first, which is a bootstrap node the user chose.
+func (n *Node) Observed() (best string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.observed
+	votes := map[string]int{}
+	for _, e := range n.echoes {
+		votes[e.addr]++
+	}
+	for _, e := range n.echoes {
+		if votes[e.addr] > votes[best] {
+			best = e.addr
+		}
+	}
+	return best
+}
+
+func (n *Node) echoed(from ID, addr string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for i := range n.echoes {
+		if n.echoes[i].from == from {
+			n.echoes[i].addr = addr
+			return
+		}
+	}
+	if len(n.echoes) < maxEchoes {
+		n.echoes = append(n.echoes, echo{from, addr})
+	}
 }
 
 // ID is this node's position in the keyspace.
@@ -238,7 +272,9 @@ func (n *Node) verifyLater(c Contact, from *quic.Conn) {
 func (n *Node) rpc(ctx context.Context, to Contact, req request) (*response, error) {
 	req.Nonce = make([]byte, 16)
 	rand.Read(req.Nonce)
-	if n.addr != "" {
+	// A request with From makes the other side ping us to check it. That ping must not carry From
+	// itself, or the two nodes check each other for ever.
+	if n.addr != "" && req.Op != "ping" {
 		self := n.Contact()
 		req.From = &self
 	}
@@ -274,11 +310,9 @@ func (n *Node) rpc(ctx context.Context, to Contact, req request) (*response, err
 		return &resp, errors.New("dht: " + resp.Err)
 	}
 	if resp.Observed != "" {
-		n.mu.Lock()
-		n.observed = resp.Observed
-		n.mu.Unlock()
+		n.echoed(IDOf(resp.Pub), resp.Observed)
 	}
-	n.admit(Contact{Pub: resp.Pub, Addr: to.Addr})
+	n.admit(Contact{Pub: resp.Pub, Addr: to.Addr, remote: c.RemoteAddr().String()})
 	return &resp, nil
 }
 
