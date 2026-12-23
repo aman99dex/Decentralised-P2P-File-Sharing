@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -43,6 +44,7 @@ func announce(ctx context.Context, node *dht.Node, ep *direct.Endpoint, root [32
 func cmdShare(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := newFlags("share", stderr)
 	bootFlag := fs.String("bootstrap", "", "comma-separated relay/DHT addresses, to announce this share")
+	asJSON := fs.Bool("json", false, "print JSON events")
 	upload := fs.Float64("upload-limit", 0, "cap upload speed in MB/s (0 = unlimited)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -50,7 +52,8 @@ func cmdShare(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	if fs.NArg() != 1 {
 		return fmt.Errorf("%w: want exactly one path to share", errUsage)
 	}
-	fmt.Fprintln(stdout, "Hashing and encrypting…")
+	u := newUI(stdout, *asJSON)
+	u.say("Hashing and encrypting…\n")
 	sh, err := swarm.NewShare(fs.Arg(0))
 	if err != nil {
 		return err
@@ -69,16 +72,17 @@ func cmdShare(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	for _, f := range sh.Index.Files {
 		total += f.Size
 	}
-	fmt.Fprintf(stdout, "Sharing %s\n", manifest.Summary(safepath.Display(sh.Index.Name), len(sh.Index.Files), total))
-	fmt.Fprintf(stdout, "Link: %s\n", sh.Link)
-	fmt.Fprintln(stdout, "Anyone with this link can read the files, and it cannot be revoked. Keep it private.")
+	u.event("link", map[string]any{"link": sh.Link.String()})
+	u.say("Sharing %s\n", manifest.Summary(safepath.Display(sh.Index.Name), len(sh.Index.Files), total))
+	u.say("Link: %s\n", sh.Link)
+	u.say("Anyone with this link can read the files, and it cannot be revoked. Keep it private.\n")
 
 	boot := *bootFlag
 	if boot == "" {
 		boot = os.Getenv("P2P_BOOTSTRAP")
 	}
 	if boot == "" {
-		fmt.Fprintf(stdout, "No --bootstrap: downloaders must be given your address with --peer: %s\n", strings.Join(ep.Candidates(""), ", "))
+		u.say("No --bootstrap: downloaders must be given your address with --peer: %s\n", strings.Join(ep.Candidates(""), ", "))
 	} else {
 		node, err := dht.New(ep.Tr, dht.Options{})
 		if err != nil {
@@ -89,7 +93,7 @@ func cmdShare(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 			return err
 		}
 		go announce(ctx, node, ep, sh.Link.Root, stderr)
-		fmt.Fprintf(stdout, "Announced to the DHT as %s. Seeding; press Ctrl-C to stop.\n", strings.Join(ep.Candidates(node.Observed()), ", "))
+		u.say("Announced to the DHT as %s. Seeding; press Ctrl-C to stop.\n", strings.Join(ep.Candidates(node.Observed()), ", "))
 	}
 	<-ctx.Done()
 	return nil
@@ -100,6 +104,8 @@ func cmdGet(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	bootFlag := fs.String("bootstrap", "", "comma-separated relay/DHT addresses to find providers")
 	peers := fs.String("peer", "", "comma-separated provider addresses to use directly")
 	dest := fs.String("dest", ".", "folder to save into")
+	yes := fs.Bool("yes", false, "accept the files without asking")
+	asJSON := fs.Bool("json", false, "print JSON events")
 	seed := fs.Bool("seed", false, "keep sharing after the download finishes (needs --bootstrap)")
 	upload := fs.Float64("upload-limit", 0, "with --seed, cap upload speed in MB/s (0 = unlimited)")
 	if err := fs.Parse(args); err != nil {
@@ -108,12 +114,13 @@ func cmdGet(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	if fs.NArg() != 0 {
 		return fmt.Errorf("%w: the link is a secret, so it is typed at the prompt or set in P2P_LINK, never on the command line", errUsage)
 	}
+	u := newUI(stdout, *asJSON)
 	in := bufio.NewReader(stdin)
 	text := strings.TrimSpace(os.Getenv("P2P_LINK"))
 	if text == "" {
-		fmt.Fprint(stdout, "Link: ")
+		u.say("Link: ")
 		var err error
-		if text, err = readLine(in); err != nil {
+		if text, err = readLine(ctx, in); err != nil {
 			return fmt.Errorf("no link given: %w", err)
 		}
 	}
@@ -164,18 +171,10 @@ func cmdGet(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 			}
 		}
 	}
-	fmt.Fprintf(stdout, "Found %d provider(s).\n", len(providers))
+	u.say("Found %d provider(s).\n", len(providers))
 
-	bar := newProgress(stdout)
-	opts := swarm.Options{
-		Dest: *dest,
-		Confirm: func(name string, files int, total int64) bool {
-			fmt.Fprintf(stdout, "Download %s? [y/N] ", manifest.Summary(name, files, total))
-			a, _ := readLine(in)
-			return strings.EqualFold(a, "y") || strings.EqualFold(a, "yes")
-		},
-		Progress: bar,
-	}
+	bar, summary := u.progress()
+	opts := swarm.Options{Dest: *dest, Confirm: u.confirm(ctx, in, *yes, "Download"), Progress: bar}
 	if *seed {
 		opts.Seed = srv
 	}
@@ -183,13 +182,15 @@ func cmdGet(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "\nverified ✓  saved to %s\n", *dest+string(os.PathSeparator)+res.Name)
+	saved := filepath.Join(*dest, res.Name)
+	u.event("done", map[string]any{"bytes": res.Total, "path": saved, "chunks_from": res.FromPeers})
+	u.say("%s\nverified ✓  saved to %s\n", summary(), saved)
 	for addr, n := range res.FromPeers {
-		fmt.Fprintf(stdout, "  %d chunks from %s\n", n, addr)
+		u.say("  %d chunks from %s\n", n, addr)
 	}
 	if *seed && node != nil {
 		go announce(ctx, node, ep, link.Root, stderr)
-		fmt.Fprintln(stdout, "Seeding; press Ctrl-C to stop.")
+		u.say("Seeding; press Ctrl-C to stop.\n")
 		<-ctx.Done()
 	}
 	return nil

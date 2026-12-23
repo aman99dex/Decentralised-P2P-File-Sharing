@@ -32,7 +32,7 @@ func TestRun(t *testing.T) {
 		{"help", []string{"--help"}, 0, "Usage:", ""},
 		{"unknown command", []string{"frobnicate"}, 2, "", `unknown command "frobnicate"`},
 		{"get refuses link in argv", []string{"get", "p2p:abc"}, 2, "", "never on the command line"},
-		{"send without relay", []string{"send", "x"}, 2, "", "no relay configured"},
+		{"send a missing file", []string{"send", "no-such-file"}, 1, "", "no-such-file"},
 		{"receive refuses code in argv", []string{"receive", "4-a-b-c", "--relay", "x:1"}, 2, "", "never on the command line"},
 	}
 
@@ -117,7 +117,7 @@ func TestSendReceiveCommands(t *testing.T) {
 	if err != nil || string(got) != "hello over the relay" {
 		t.Fatalf("received %q, %v", got, err)
 	}
-	if !strings.Contains(recvOut.String(), "Receive hello.txt (20 B, 1 file) from peer? [y/N]") {
+	if !strings.Contains(recvOut.String(), "Receive hello.txt (20 B, 1 file)? [y/N]") {
 		t.Fatalf("prompt not as specified: %q", recvOut.String())
 	}
 }
@@ -268,5 +268,117 @@ func waitFor(t *testing.T, b *lockedBuffer, substr string) {
 			t.Fatalf("timed out waiting for %q in %q", substr, b.String())
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// startRelay runs `p2p relay` in-process and returns once it listens.
+func startRelay(t *testing.T, ctx context.Context, addr string) {
+	t.Helper()
+	var out lockedBuffer
+	go run(ctx, []string{"relay", "--listen", addr}, strings.NewReader(""), &out, &out)
+	waitFor(t, &out, "listening")
+}
+
+func waitCode(t *testing.T, out *lockedBuffer) string {
+	t.Helper()
+	waitFor(t, out, `"code"`)
+	return regexp.MustCompile(`"code":"(\d\S*?)"`).FindStringSubmatch(out.String())[1]
+}
+
+// Ctrl-C (a cancelled context) used to be swallowed: once the transfer had started nothing
+// looked at it. Both sides must stop within seconds, say why, keep what was verified, and the
+// next attempt must continue from there. The folder has an empty file, which used to make
+// every retry fail with "already exists".
+func TestInterruptThenResume(t *testing.T) {
+	t.Setenv("P2P_CODE", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	const addr = "127.0.0.1:34901"
+	startRelay(t, ctx, addr)
+
+	src := filepath.Join(t.TempDir(), "album")
+	os.MkdirAll(src, 0o755)
+	big := make([]byte, 200<<20)
+	rand.Read(big)
+	os.WriteFile(filepath.Join(src, "big.bin"), big, 0o644)
+	os.WriteFile(filepath.Join(src, "empty"), nil, 0o644)
+	dest := t.TempDir()
+
+	attempt := func(interruptReceiver bool) (sendCode, recvCode int, recvOut, sendErr string) {
+		var sOut, sErr, rOut, rErr lockedBuffer
+		sc, rc := make(chan int, 1), make(chan int, 1)
+		go func() {
+			sc <- run(ctx, []string{"send", "--json", "--relay-only", "--relay", addr, src}, strings.NewReader(""), &sOut, &sErr)
+		}()
+		code := waitCode(t, &sOut)
+		rctx, stop := context.WithCancel(ctx)
+		defer stop()
+		go func() {
+			rc <- run(rctx, []string{"receive", "--json", "--yes", "--relay-only", "--relay", addr, "--dest", dest},
+				strings.NewReader(code+"\n"), &rOut, &rErr)
+		}()
+		if interruptReceiver {
+			for i := 0; ; i++ { // let some verified bytes reach the disk first
+				if st, err := os.Stat(filepath.Join(dest, "album", "empty")); err == nil && st != nil && i > 0 {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			time.Sleep(150 * time.Millisecond)
+			stop()
+			start := time.Now()
+			defer func() {
+				if el := time.Since(start); el > 15*time.Second {
+					t.Errorf("stopping took %v", el)
+				}
+			}()
+		}
+		return <-sc, <-rc, rOut.String() + rErr.String(), sErr.String()
+	}
+
+	sc, rc, out, sendErr := attempt(true)
+	if rc != 130 || !strings.Contains(out, "interrupted") {
+		t.Fatalf("receiver exit %d, want 130: %s", rc, out)
+	}
+	if sc != 1 || !strings.Contains(sendErr, "the other side") {
+		t.Fatalf("sender exit %d: %q", sc, sendErr)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "album", "big.bin.p2ppart")); err != nil {
+		t.Fatalf("no partial file kept: %v", err)
+	}
+	sc, rc, out, sendErr = attempt(false)
+	if sc != 0 || rc != 0 {
+		t.Fatalf("second attempt: send %d %s, receive %d %s", sc, sendErr, rc, out)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dest, "album", "big.bin")); !bytes.Equal(got, big) {
+		t.Fatal("resumed file differs")
+	}
+}
+
+// With no relay configured the two sides find each other by multicast.
+func TestLANWithoutRelay(t *testing.T) {
+	t.Setenv("P2P_CODE", "")
+	t.Setenv("P2P_RELAY", "")
+	t.Setenv("P2P_BOOTSTRAP", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	src := filepath.Join(t.TempDir(), "hello.txt")
+	os.WriteFile(src, []byte("no relay involved"), 0o644)
+	var sOut, sErr, rOut, rErr lockedBuffer
+	sc := make(chan int, 1)
+	go func() { sc <- run(ctx, []string{"send", "--json", src}, strings.NewReader(""), &sOut, &sErr) }()
+	code := waitCode(t, &sOut)
+	dest := t.TempDir()
+	if rc := run(ctx, []string{"receive", "--json", "--yes", "--dest", dest}, strings.NewReader(code+"\n"), &rOut, &rErr); rc != 0 {
+		t.Fatalf("receive exit %d: %s", rc, rErr.String())
+	}
+	if c := <-sc; c != 0 {
+		t.Fatalf("send exit %d: %s", c, sErr.String())
+	}
+	if got, _ := os.ReadFile(filepath.Join(dest, "hello.txt")); string(got) != "no relay involved" {
+		t.Fatalf("got %q", got)
+	}
+	if !strings.Contains(rOut.String(), `"path":"lan"`) {
+		t.Fatalf("not a LAN transfer: %s", rOut.String())
 	}
 }
