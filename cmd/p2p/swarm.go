@@ -21,6 +21,18 @@ import (
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/swarm"
 )
 
+// providerValue encodes as many addresses as fit in a DHT record. A machine with Docker, a VPN and
+// several IPv6 addresses can have more than that; the first ones matter most, since the list
+// starts with our public address.
+func providerValue(addrs []string) (val []byte, used []string) {
+	for n := len(addrs); ; n-- {
+		val, _ = json.Marshal(map[string][]string{"addrs": addrs[:n]})
+		if len(val) <= dht.MaxValue || n == 0 {
+			return val, addrs[:n]
+		}
+	}
+}
+
 // announce keeps a signed provider record for root in the DHT fresh (records live 10 minutes)
 // until ctx ends. The record lists the addresses downloaders can dial.
 func announce(ctx context.Context, node *dht.Node, ep *direct.Endpoint, root [32]byte, u *ui, stderr io.Writer) {
@@ -30,8 +42,7 @@ func announce(ctx context.Context, node *dht.Node, ep *direct.Endpoint, root [32
 	}
 	told := false
 	for seq := uint64(1); ctx.Err() == nil; seq++ {
-		addrs := ep.Candidates(node.Observed())
-		val, _ := json.Marshal(map[string][]string{"addrs": addrs})
+		val, addrs := providerValue(ep.Candidates(node.Observed()))
 		rec := dht.NewRecord(priv, dht.ProviderKey(root), val, seq, dht.MaxTTL)
 		wait := dht.MaxTTL * 4 / 5
 		n, err := node.Publish(ctx, rec)

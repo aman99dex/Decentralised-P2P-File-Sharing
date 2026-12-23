@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	mrand "math/rand/v2"
 	"os"
 	"strings"
 	"time"
@@ -113,15 +114,19 @@ func (r *rendezvous) allocate(ctx context.Context, ep *direct.Endpoint) (*waitin
 	return nil, fmt.Errorf("no relay would give us a nameplate: %w", lastErr)
 }
 
-// claim connects the receiver to the sender and runs the PAKE. In DHT mode it tries every
-// record found under the nameplate: a forged or stale record points to a relay where the
-// handshake fails, and costs its author exactly one online guess (ADR-0008).
+// maxBadCodes is how many wrong guesses at the words a DHT receiver lets through per run. Each
+// forged record gives its author one guess. Stopping at the first would let one forged record
+// block an honest sender; three tolerates two forgers and keeps the total small (ADR-0008).
+const maxBadCodes = 3
+
+// claim connects the receiver to the sender and runs the PAKE. In DHT mode it tries the records
+// found under the nameplate until one works or maxBadCodes have failed the code check.
 func (r *rendezvous) claim(ctx context.Context, ep *direct.Endpoint, nameplate, words string) (*qtls.Stream, *session.Session, error) {
 	shake := func(st *qtls.Stream, senderPub []byte) (*session.Session, error) {
 		defer context.AfterFunc(ctx, st.Abort)()
 		sess, err := session.Handshake(st, false, nameplate, words, senderPub)
 		if err != nil {
-			st.Close()
+			st.Abort() // nothing left to deliver, so do not wait for a peer that may be hostile
 		}
 		return sess, err
 	}
@@ -153,7 +158,11 @@ func (r *rendezvous) claim(ctx context.Context, ep *direct.Endpoint, nameplate, 
 	if err != nil {
 		return nil, nil, fmt.Errorf("no sender is publishing code %s (is it typed right, and has it expired?)", nameplate)
 	}
+	// In random order: records carry a sequence number their author chose, and going by it would
+	// let forgers put themselves first.
+	mrand.Shuffle(len(recs), func(i, j int) { recs[i], recs[j] = recs[j], recs[i] })
 	last := errors.New("no usable record")
+	bad := 0
 	for _, rec := range recs {
 		var v struct{ Relay string }
 		if json.Unmarshal(rec.Value, &v) != nil || v.Relay == "" {
@@ -165,6 +174,11 @@ func (r *rendezvous) claim(ctx context.Context, ep *direct.Endpoint, nameplate, 
 			continue
 		}
 		sess, err := shake(st, rec.Pub)
+		if errors.Is(err, session.ErrBadCode) {
+			if bad++; bad == maxBadCodes {
+				return nil, nil, fmt.Errorf("%w (%d senders tried; ask for a new code)", err, bad)
+			}
+		}
 		if err != nil {
 			last = err
 			continue
