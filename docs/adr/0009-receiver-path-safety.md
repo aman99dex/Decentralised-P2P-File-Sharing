@@ -48,6 +48,20 @@ plus a table of known-bad inputs, on both Windows and Linux runners in CI.
 Some legitimate but exotic filenames are rejected. That's the right trade-off, and the error
 message names the rule that rejected the file.
 
+## Update, 2026-12-24
+Checking a path and then opening it leaves a gap in which another local process can swap a
+directory for a symlink. All writes now go through `os.Root`, which refuses to leave the
+destination at the moment of opening, on every OS. In addition:
+- **The name at the prompt must match the files.** The offer carries a name, and the file list
+  arrives with it; every path must be that name or sit below it. Before this, a sender could offer
+  `holiday.jpg` and deliver `.bashrc`.
+- **A finished file is hard-linked into place, then the partial is removed.** A link fails if the
+  target exists, so there is no moment in which an existing file can be replaced. File systems
+  without hard links (exFAT) fall back to a check and a rename.
+- Names ending in `.p2ppart` are refused, because that is what our own partial files are called.
+- The prompt also strips Unicode format characters: a right-to-left override can make `exe.gpj`
+  read as `jpg.exe`.
+
 ## What an interviewer might ask
 - *Where's the trust boundary?* The PAKE proves who you're talking to. It doesn't prove
   that person is benign.

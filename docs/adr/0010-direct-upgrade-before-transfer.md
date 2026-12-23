@@ -41,6 +41,14 @@ After the PAKE, both peers:
   and `RESULT` machinery here is reused as is.
 - A second direct path (for example an IPv6 one after an IPv4 one) is out of scope.
 
+## Update, 2026-12-24: learn the address from the punch packets
+A receiver behind a symmetric NAT sends from a port that no candidate list can contain. If the
+sender's NAT lets anyone in (full cone), its punch packets do arrive, and the address they came
+from is the way back. The sender now dials it (ICE calls this a peer-reflexive candidate, RFC
+8445). Each punch packet carries a 16-byte value derived from the PAKE key, so a stranger cannot
+make the sender dial an address of its choice, and at most 4 addresses are learned. In the NAT lab
+this moved the full cone / symmetric pair from the relay to a direct path.
+
 ## What an interviewer might ask
 - *Why not just trust the QUIC handshake?* It authenticates nobody: both certificates are
   throwaway. The relay knows both addresses and could dial in first. Only a MAC keyed by the

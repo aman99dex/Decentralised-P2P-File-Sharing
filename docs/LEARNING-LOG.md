@@ -199,3 +199,32 @@ shared CPU); why a rate-limited seeder models a home upload link; reading a benc
 **Quiz seeds.** Why is 1.94x not 4x and how would you find out? Why does the DHT need only ~2
 rounds at 50 nodes but more at 1,000,000? What does the corruption test prove that the unit test
 does not?
+
+---
+
+## 2026-12-24: hardening, LAN mode, honest benchmarks (Phase 8)
+
+**Built.** Fixes for everything in [WHAT_BROKE.md](WHAT_BROKE.md); `internal/lan` (ADR-0013);
+`internal/safepath/dest.go`; Ctrl-C, ETA, `--json`, `--yes`; `bench/` against croc, scp and iperf3;
+CI jobs for the NAT lab, real processes, fuzzing and a release rehearsal.
+
+**Concepts.**
+- *Channel binding*: a signature proves who made it, not who it was meant for. Tie it to the
+  connection (TLS exporter) or it can be forwarded.
+- *Time of check, time of use*: a path that was safe when you looked may not be when you open it.
+  `os.Root` makes the check and the open one operation.
+- *Every wait needs a deadline*, and a QUIC keep-alive is not one.
+- *Bound everything a peer can make you do*: bytes, names, contacts, open files, dials, CPU.
+- *Peer-reflexive candidates*: a packet that arrives tells you an address nobody could list.
+- *A QUIC stream is lazy*: the other side sees it when the first byte arrives.
+- *Multicast loopback* is applied on the sending socket by POSIX and on the receiving one by Windows.
+- *Token bucket*: carry the overshoot forward, or the cap is lower than it says.
+
+**Go features.** `os.Root`; `errors.As` with a typed error; `context.AfterFunc` to turn a
+cancelled context into a socket deadline; `tls.ConnectionState.ExportKeyingMaterial`;
+`crypto/hkdf` in the standard library; native fuzzing of a whole protocol by scripting the peer.
+
+**Quiz seeds.** Why is signing a fresh nonce not enough to prove who you are talking to? Why does a
+finished file get a hard link instead of a rename? Why is a relay limit per IPv6 address no
+limit? Why can a symmetric NAT connect to a full-cone NAT but not to a port-restricted one? What is wrong with
+comparing two benchmark runs when both the code and the machine changed?

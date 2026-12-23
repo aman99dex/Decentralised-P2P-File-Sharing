@@ -35,6 +35,11 @@ rendezvous (DHT) is public, so the content must stay secret from them.
 - **Skipped on purpose:** choking and tit-for-tat (peers are not scarce-bandwidth strangers
   here), bitmap refresh while connected (availability is sampled at connect time).
 
+## Update, 2026-12-24
+Every wait on a peer has a deadline, the download ends when the last chunk is written and does not
+wait for slow duplicates of it, and `share` says "announced" only when a DHT node has stored the
+record.
+
 ## Known gaps
 - **Providers must be reachable** (public address, your LAN, or a forwarded port). A provider
   behind a NAT is not found by hole punching in this build; adding DCUtR-style punching to the

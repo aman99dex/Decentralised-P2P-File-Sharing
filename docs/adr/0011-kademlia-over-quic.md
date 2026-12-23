@@ -34,6 +34,18 @@ to find the sender's relay from the code alone, so any relay can serve and none 
 - **Transport:** RPC is one QUIC stream per request on the node's one UDP socket, sharing the
   relay's listener (negotiated by ALPN `p2p/1-dht`).
 
+## Update, 2026-12-24
+- **The identity proof is bound to the connection.** A signature over the nonce alone could be
+  forwarded: Mallory passes Alice's nonce to Bob, returns Bob's signature, and Alice files
+  Mallory's address under Bob's ID. The signature now also covers a value exported from the TLS
+  session (RFC 5705), which differs on the two connections.
+- **An answer is bounded** (contacts, records, rounds), and a returned record must be for the key
+  that was asked for.
+- A full store first drops expired records before it refuses a new one.
+- **Open:** a lookup stops at the first node that returns records, and a node keeps at most 8
+  publishers for a key. Someone who learns a nameplate or a share root can fill those places with
+  their own records. That blocks a rendezvous; it does not expose data.
+
 ## Not built (known gaps)
 Bucket refresh and republish (records live 10 min, so republish is unnecessary; refresh would
 matter for long-lived nodes), disjoint-path lookups, the S/Kademlia puzzle, persistence of the

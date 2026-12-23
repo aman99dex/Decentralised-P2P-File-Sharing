@@ -30,6 +30,14 @@ extra is the attempt timeout (ADR-0010). Not tested: real carrier-grade NAT, IPv
 every destination, unsolicited packets dropped without leaving state); `full` forwards any
 inbound UDP; `symmetric` uses a new port per destination; `quirky` is stock Linux conntrack.
 
+**Update, 2026-12-24 (GitHub runner, Ubuntu, `NETEM="delay 20ms"`, now a CI job).** The seven
+pairs without a symmetric NAT are direct (0.9 s for 20 MB). `symmetric`/`full` was direct too:
+the sender's packets reach a NAT that lets anyone in, from whatever port. The October run recorded
+it as relayed; we do not know why, and the environment was different (Docker Desktop).
+`full`/`symmetric` was relayed (6.7 s) until the sender learned to dial the address the punch
+packets come from, and is direct since (0.9 s). `symmetric` with `cone` or `symmetric` needs the
+relay (6.7 s). `lab/matrix.sh` now fails if any pair takes another path.
+
 ## What building the lab taught us (each of these cost an hour)
 1. **Our first "all direct" matrix was a lie.** Docker's host happily routed
    `192.168.1.x` to `192.168.2.x`, so the peers reached each other's *private* addresses and
