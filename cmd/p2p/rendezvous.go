@@ -1,0 +1,134 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/dht"
+	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/direct"
+	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/relay"
+	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/session"
+)
+
+// rendezvous is how two peers find each other: one fixed relay (--relay), or the DHT
+// (--bootstrap), where the sender's relay is published under the code's nameplate and the
+// receiver looks it up.
+type rendezvous struct {
+	relayAddr string   // single-relay mode
+	bootstrap []string // DHT mode
+}
+
+func newRendezvous(relayFlag, bootstrapFlag string) (*rendezvous, error) {
+	if bootstrapFlag == "" {
+		bootstrapFlag = os.Getenv("P2P_BOOTSTRAP")
+	}
+	if bootstrapFlag != "" {
+		return &rendezvous{bootstrap: strings.Split(bootstrapFlag, ",")}, nil
+	}
+	addr, err := relayAddr(relayFlag)
+	if err != nil {
+		return nil, err
+	}
+	return &rendezvous{relayAddr: addr}, nil
+}
+
+// allocate gets a nameplate for the sender. In DHT mode it picks a random 6-digit nameplate
+// on a relay from the bootstrap list and publishes a signed record for it; senderPub is then
+// bound into the PAKE.
+func (r *rendezvous) allocate(ctx context.Context, ep *direct.Endpoint) (p *relay.Pending, senderPub []byte, err error) {
+	if r.bootstrap == nil {
+		p, err = relay.Allocate(ctx, ep.Tr, r.relayAddr)
+		return p, nil, err
+	}
+	node, err := dht.New(ep.Tr, dht.Options{}) // client mode: looks up and publishes, never served
+	if err != nil {
+		return nil, nil, err
+	}
+	defer node.Close()
+	if err := node.Bootstrap(ctx, r.bootstrap); err != nil {
+		return nil, nil, err
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		n, _ := rand.Int(rand.Reader, big.NewInt(900_000))
+		nameplate := fmt.Sprint(100_000 + n.Int64())
+		for _, relayAddr := range r.bootstrap {
+			p, lastErr = relay.AllocateNameplate(ctx, ep.Tr, relayAddr, nameplate)
+			if lastErr != nil {
+				continue
+			}
+			val, _ := json.Marshal(map[string]string{"relay": relayAddr})
+			rec := dht.NewRecord(priv, dht.RendezvousKey(nameplate), val, 1, dht.MaxTTL)
+			if _, err := node.Publish(ctx, rec); err != nil {
+				p.Close()
+				return nil, nil, fmt.Errorf("could not publish the code to the DHT: %w", err)
+			}
+			return p, pub, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("no relay would give us a nameplate: %w", lastErr)
+}
+
+// claim connects the receiver to the sender and runs the PAKE. In DHT mode it tries every
+// record found under the nameplate: a forged or stale record points to a relay where the
+// handshake fails, and costs its author exactly one online guess (ADR-0008).
+func (r *rendezvous) claim(ctx context.Context, ep *direct.Endpoint, nameplate, words string) (*relay.Stream, *session.Session, error) {
+	if r.bootstrap == nil {
+		st, err := relay.Claim(ctx, ep.Tr, r.relayAddr, nameplate)
+		if err != nil {
+			return nil, nil, err
+		}
+		sess, err := session.Handshake(st, false, nameplate, words, nil)
+		if err != nil {
+			st.Close()
+			return nil, nil, err
+		}
+		return st, sess, nil
+	}
+	node, err := dht.New(ep.Tr, dht.Options{})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer node.Close()
+	if err := node.Bootstrap(ctx, r.bootstrap); err != nil {
+		return nil, nil, err
+	}
+	lctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	recs, _, err := node.Lookup(lctx, dht.RendezvousKey(nameplate))
+	if err != nil {
+		return nil, nil, fmt.Errorf("no sender is publishing code %s (is it typed right, and has it expired?)", nameplate)
+	}
+	var last error = errors.New("no usable record")
+	for _, rec := range recs {
+		var v struct{ Relay string }
+		if json.Unmarshal(rec.Value, &v) != nil || v.Relay == "" {
+			continue
+		}
+		st, err := relay.Claim(ctx, ep.Tr, v.Relay, nameplate)
+		if err != nil {
+			last = err
+			continue
+		}
+		sess, err := session.Handshake(st, false, nameplate, words, rec.Pub)
+		if err != nil {
+			st.Close()
+			last = err
+			continue
+		}
+		return st, sess, nil
+	}
+	return nil, nil, last
+}
