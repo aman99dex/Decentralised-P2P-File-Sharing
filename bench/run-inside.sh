@@ -25,8 +25,9 @@ sleep 1
 
 now() { date +%s%N; }
 peak() { awk '/Maximum resident/{printf "%d", $6/1024}' "$1"; }
-MAX=300 # seconds before a transfer counts as failed
+MAX=120 # seconds before a transfer counts as failed
 finish() { # start, end, received file: prints the result line, or nothing if the file is wrong
+  echo "  run: $((($2 - $1) / 1000000)) ms" >&2
   if cmp -s /data/src/file "$3"; then echo "$1 $2 $(peak /tmp/s.time) $(peak /tmp/r.time)"
   else echo "FAILED:" >&2; tail -c 600 /tmp/s.log /tmp/s.err /tmp/r.log >&2; fi
 }
@@ -37,8 +38,9 @@ finish() { # start, end, received file: prints the result line, or nothing if th
 run_p2p() {
   rm -rf /data/dst; : >/tmp/s.log
   # A relay of its own for each run: one relay allows 5 claims a minute per address.
-  on r /p2p relay --listen 10.9.0.3:4001 >/tmp/relay.log 2>&1 &
-  local relay=$!; until grep -q listening /tmp/relay.log; do sleep 0.1; done
+  # Not through on(): the pid must be the relay's, not that of a subshell around it.
+  ip netns exec r /p2p relay --listen 10.9.0.3:4001 >/tmp/relay.log 2>&1 &
+  local relay=$!; for _ in $(seq 50); do grep -q listening /tmp/relay.log && break; sleep 0.1; done
   on a /usr/bin/time -v -o /tmp/s.time timeout $MAX /p2p send --relay 10.9.0.3:4001 "$@" /data/src/file >/tmp/s.log 2>/tmp/s.err &
   local pid=$! code=""
   while [ -z "$code" ] && kill -0 $pid 2>/dev/null; do sleep 0.1; code=$(sed -n 's/^Code: //p' /tmp/s.log); done
