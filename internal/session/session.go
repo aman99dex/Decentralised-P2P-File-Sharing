@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"time"
 
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/secure"
 	"github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/spake2"
@@ -17,6 +19,10 @@ import (
 // ErrBadCode means key confirmation failed: the peer used a different code, or someone is
 // in the middle. Both sides abort and the nameplate is already burned by the relay.
 var ErrBadCode = errors.New("code check failed: the other side used a different code, or the connection was tampered with")
+
+// Timeout bounds the handshake. Without it, a stranger who claims the nameplate and then
+// says nothing would keep the sender waiting for ever.
+const Timeout = 15 * time.Second
 
 // Session is an authenticated channel plus what later steps (direct paths) need to prove
 // they talk to the same peer.
@@ -31,6 +37,12 @@ type Session struct {
 // (DHT mode), is bound into the sender's PAKE identity: a receiver that followed a forged
 // rendezvous record runs the PAKE against the wrong identity and confirmation fails (ADR-0008).
 func Handshake(stream io.ReadWriter, isSender bool, nameplate, words string, senderPub []byte) (*Session, error) {
+	if d, ok := stream.(interface{ SetDeadline(time.Time) error }); ok {
+		if err := d.SetDeadline(time.Now().Add(Timeout)); err != nil {
+			return nil, err
+		}
+		defer func() { _ = d.SetDeadline(time.Time{}) }() // a dead stream fails on its next use
+	}
 	w := spake2.DeriveW(nameplate, words)
 	ex, mine, err := spake2.Start(isSender, w, append(bytes.Clone(spake2.IDSender), senderPub...), spake2.IDReceiver, spake2.AAD)
 	if err != nil {
@@ -52,7 +64,10 @@ func Handshake(stream io.ReadWriter, isSender bool, nameplate, words string, sen
 			return nil, err
 		}
 		cB, err := readExact(stream, 32)
-		if err != nil || !keys.Verify(cB) {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, fmt.Errorf("handshake: %w", err)
+		}
+		if err != nil || !keys.Verify(cB) { // a receiver that sees a bad MAC hangs up without a word
 			return nil, ErrBadCode
 		}
 	} else {
@@ -67,7 +82,10 @@ func Handshake(stream io.ReadWriter, isSender bool, nameplate, words string, sen
 			return nil, err
 		}
 		cA, err := readExact(stream, 32)
-		if err != nil || !keys.Verify(cA) {
+		if err != nil {
+			return nil, fmt.Errorf("handshake: %w", err)
+		}
+		if !keys.Verify(cA) {
 			return nil, ErrBadCode // abort without answering: no oracle for the guesser
 		}
 		if err := secure.WriteFrame(stream, keys.Confirm); err != nil {

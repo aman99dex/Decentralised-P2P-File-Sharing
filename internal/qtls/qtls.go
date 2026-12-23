@@ -57,5 +57,6 @@ func Config() *quic.Config {
 		KeepAlivePeriod:            15 * time.Second,
 		MaxStreamReceiveWindow:     32 << 20,
 		MaxConnectionReceiveWindow: 64 << 20,
+		MaxIncomingUniStreams:      -1, // no protocol here uses them
 	}
 }

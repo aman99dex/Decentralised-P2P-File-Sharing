@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -15,28 +13,7 @@ import (
 )
 
 // Stream is a relayed byte stream to the peer. Close it when the transfer is finished.
-type Stream struct {
-	*quic.Stream
-	conn *quic.Conn
-	// Observed is our public address as the relay saw it (address echo, ADR-0005).
-	Observed string
-	once     sync.Once
-}
-
-// Close sends FIN, waits (briefly) for the peer's FIN, then closes the connection. Closing
-// the connection straight away would discard bytes still in flight, such as the final END
-// record. The peer's FIN proves it read everything we sent: both sides call Close only after
-// the protocol is over, and a side closes its end only once it has read what it expected.
-// It is safe to call more than once.
-func (s *Stream) Close() error {
-	s.once.Do(func() {
-		s.Stream.Close()
-		s.Stream.SetReadDeadline(time.Now().Add(5 * time.Second))
-		io.Copy(io.Discard, s.Stream) // returns at the peer's FIN, an error, or the deadline
-		s.conn.CloseWithError(0, "done")
-	})
-	return nil
-}
+type Stream = qtls.Stream
 
 // Pending is a sender waiting at a relay for a receiver to claim its nameplate.
 type Pending struct {
@@ -69,7 +46,7 @@ func request1(ctx context.Context, tr *quic.Transport, addr string, req request)
 		conn.CloseWithError(1, "")
 		return nil, reply{}, err
 	}
-	s := &Stream{Stream: st, conn: conn}
+	s := qtls.NewStream(conn, st)
 	if err := writeJSON(s, req); err != nil {
 		s.Close()
 		return nil, reply{}, err

@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -44,6 +43,7 @@ const (
 const (
 	pathID        = 1 // the relayed path is 0 (ADR-0004)
 	maxCandidates = 16
+	negotiation   = 10 * time.Second // for each exchange of control messages
 )
 
 // ErrNoDirect means no direct path could be established; the caller stays on the relay.
@@ -142,21 +142,14 @@ type Info struct {
 	Remote string
 	RTT    time.Duration
 
-	qc   *quic.Conn
-	st   *quic.Stream
-	once sync.Once
+	st *qtls.Stream
 }
 
-// Close ends the path gracefully: FIN, wait briefly for the peer's FIN (proof it read
-// everything we sent, such as the final END record), then close the connection.
-func (i *Info) Close() {
-	i.once.Do(func() {
-		i.st.Close()
-		i.st.SetReadDeadline(time.Now().Add(5 * time.Second))
-		io.Copy(io.Discard, i.st)
-		i.qc.CloseWithError(0, "done")
-	})
-}
+// Close ends the path gracefully (see qtls.Stream.Close).
+func (i *Info) Close() { i.st.Close() }
+
+// Abort drops the path at once.
+func (i *Info) Abort() { i.st.Abort() }
 
 // path is one confirmed candidate connection.
 type path struct {
@@ -167,7 +160,7 @@ type path struct {
 }
 
 func (p *path) info() *Info {
-	return &Info{Remote: p.addr.String(), RTT: p.qc.ConnectionStats().SmoothedRTT, qc: p.qc, st: p.st}
+	return &Info{Remote: p.addr.String(), RTT: p.qc.ConnectionStats().SmoothedRTT, st: qtls.NewStream(p.qc, p.st)}
 }
 
 // Upgrade tries to move the session to a direct path. Both peers must call it at the same
@@ -182,6 +175,9 @@ func Upgrade(ctx context.Context, e *Endpoint, s *session.Session, isSender bool
 	if mine == nil {
 		mine = localCandidates(e.Port(), o)
 	}
+	// The peer is authenticated but may still stall; without a bound it would hang us here.
+	s.Conn.SetDeadline(time.Now().Add(negotiation))
+	defer s.Conn.SetDeadline(time.Time{})
 	b, _ := json.Marshal(mine)
 	if err := s.Conn.WriteMsg(msgCandidates, b); err != nil {
 		return nil, nil, err
@@ -202,6 +198,7 @@ func Upgrade(ctx context.Context, e *Endpoint, s *session.Session, isSender bool
 	if err := syncStart(s.Conn, isSender); err != nil {
 		return nil, nil, err
 	}
+	s.Conn.SetDeadline(time.Now().Add(o.Timeout + negotiation))
 	actx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
 	var won *path
@@ -303,7 +300,7 @@ func punch(ctx context.Context, e *Endpoint, addrs []netip.AddrPort) {
 	defer t.Stop()
 	for {
 		for _, a := range addrs {
-			e.Tr.WriteTo([]byte("p2p punch"), net.UDPAddrFromAddrPort(a))
+			_, _ = e.Tr.WriteTo([]byte("p2p punch"), net.UDPAddrFromAddrPort(a)) // sent again in 200 ms
 		}
 		select {
 		case <-ctx.Done():
@@ -453,8 +450,13 @@ func parseCandidates(raw []string, allowLoopback bool) []netip.AddrPort {
 		if len(out) == maxCandidates {
 			break
 		}
-		if ap, err := netip.ParseAddrPort(s); err == nil && usable(ap, allowLoopback) {
-			out = append(out, netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			continue
+		}
+		// Unmap first: ::ffff:0.0.0.0 must be judged as 0.0.0.0.
+		if ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()); usable(ap, allowLoopback) {
+			out = append(out, ap)
 		}
 	}
 	return out
@@ -462,7 +464,8 @@ func parseCandidates(raw []string, allowLoopback bool) []netip.AddrPort {
 
 func usable(ap netip.AddrPort, allowLoopback bool) bool {
 	a := ap.Addr()
-	if ap.Port() == 0 || !a.IsValid() || a.IsUnspecified() || a.IsMulticast() || a.IsLinkLocalUnicast() {
+	if ap.Port() == 0 || !a.IsValid() || a.IsUnspecified() || a.IsMulticast() || a.IsLinkLocalUnicast() ||
+		a == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
 		return false
 	}
 	return allowLoopback || !a.IsLoopback()
