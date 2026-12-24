@@ -8,13 +8,40 @@ linters:
     - misspell
   settings:
     errcheck:
-      # These only write human-readable output to the terminal; if that fails there is
-      # nothing useful to do. Network writes never go through fmt (we write binary frames
-      # with conn.Write and always check the error).
       exclude-functions:
+        # Human-readable terminal output: if it fails there is nothing useful to do.
         - fmt.Fprint
         - fmt.Fprintf
         - fmt.Fprintln
+        # Teardown and deadlines of a connection. They fail only when it is already dead, which
+        # the next read or write reports.
+        - (*github.com/quic-go/quic-go.Conn).CloseWithError
+        - (*github.com/quic-go/quic-go.Stream).Close
+        - (*github.com/quic-go/quic-go.Stream).SetDeadline
+        - (*github.com/quic-go/quic-go.Stream).SetReadDeadline
+        - (*github.com/quic-go/quic-go.Stream).SetWriteDeadline
+        - (*github.com/quic-go/quic-go.Listener).Close
+        - (*github.com/quic-go/quic-go.Transport).Close
+        - (*github.com/aman99dex/Decentralised-P2P-File-Sharing/internal/qtls.Stream).Close
+        - (*net.conn).Close # what UDPConn.Close is promoted from
+        - (*os.File).Close # deferred clean-up; every write path checks its own Close
+    gosec:
+      excludes:
+        - G104 # errcheck above does this job, with reasons
+        - G115 # integer conversions: every length is bounded before it is converted
+        - G301 # received folders and files get normal permissions (the umask still applies)
+        - G302
+        - G304 # opening the file the user named is what this program does
+        - G306
+        - G404 # math/rand picks which chunk to ask for next and which nameplate is free; no secrets
+  exclusions:
+    rules:
+      # Tests set up fixtures and drive hostile peers; a failed step shows up as a failed test.
+      - path: _test\.go
+        linters: [errcheck, gosec, errorlint]
+      # The deferred Close of something that was only read.
+      - linters: [errcheck]
+        source: 'defer .*\.Close\(\)'
 
 formatters:
   enable:

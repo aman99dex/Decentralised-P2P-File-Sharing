@@ -4,6 +4,11 @@ The intent is in `docs/intent/p2p-share.md`, the evidence in `docs/research/`, a
 reasoning behind each decision in `docs/adr/`. This file says **what** we build and **in what
 order**.
 
+> **This is the plan, written before the code.** Where the build went another way, the ADRs are
+> right: the path is chosen before the transfer and never migrates (ADR-0010); on a LAN the peers use
+> our own multicast question, not mDNS (ADR-0013); writes go through `os.Root` (ADR-0009). No public
+> relay and no release exist. What is built is in `docs/PROGRESS.md`.
+
 ## 1. The product in one screen
 
 ```
@@ -31,9 +36,11 @@ Other commands:
 1. **Confidentiality and integrity, end to end.** Only the two code holders can read or
    change the content, filenames or sizes. Relays, DHT nodes and network observers see
    ciphertext, IP addresses, timing and lengths only.
-2. **One guess per attempt.** An active attacker gets at most one online guess at the code,
-   about a 1-in-16.7M chance (24 bits). A failed key confirmation aborts both sides. Nobody
-   can brute-force the code offline.
+2. **A few guesses per attempt, all online.** Each guess at the code has a 1-in-16.7M chance
+   (24 bits). Each run of the PAKE allows one. An attacker in the middle of a relayed or LAN
+   transfer runs it once with each side: two guesses. With the DHT, a receiver tries at most
+   three senders, so three guesses per `receive`, and one against the sender (ADR-0008). A failed
+   key confirmation ends that run. Nobody can brute-force the code offline.
 3. **Every byte is verified.** Each chunk is checked against a Merkle root that has been
    authenticated, before it is written to disk. A corrupt or malicious chunk is rejected and
    fetched again.
@@ -134,6 +141,8 @@ so the transport works; our trust comes from the PAKE (ADR-0004).
   - chunks are encrypted with nonce = chunk index;
   - **the root is over the ciphertext**, so seeders verify chunks without being able to
     read them;
+  - `<root>` is `SHA-256("p2p/1 share root" ‖ uint64 BE chunk count ‖ MTH)`, because the Merkle
+    root alone does not say how many leaves it has (ADR-0012);
   - the link is a bearer token: anyone who has it can read the file, and it can't be
     revoked. The CLI says so when it prints the link.
 

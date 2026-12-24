@@ -13,3 +13,6 @@
 .idea/
 .DS_Store
 
+lab/p2p
+*.test.exe
+bench/p2p

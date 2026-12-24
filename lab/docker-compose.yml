@@ -1,0 +1,69 @@
+# NAT lab (SPEC phase 4): two peers, each behind its own NAT router, and a relay on the
+# "internet" between them. (Docker's "internal" networks are NOT used: since Docker 28 they drop
+# bridged frames addressed outside their subnet, which breaks routing through a NAT container.)
+#
+#   peera 192.168.1.10 ─ nata ─┐                    ┌─ natb ─ peerb 192.168.2.10
+#                  (lana)      ├─ wan 10.100.0.0/24 ┤        (lanb)
+#                              └──── relay 10.100.0.2 ────┘
+#
+# Drive it with lab/run.sh. NAT types: cone | full | symmetric | quirky (see nat.sh).
+name: natlab
+
+x-node: &node
+  image: p2p-lab
+  cap_add: [NET_ADMIN]
+  init: true
+
+services:
+  relay:
+    container_name: relay
+    <<: *node
+    command: ["/p2p", "relay", "--listen", ":4001"]
+    networks:
+      wan: {ipv4_address: 10.100.0.2}
+
+  nata:
+    container_name: nata
+    <<: *node
+    command: ["/nat.sh"]
+    sysctls: ["net.ipv4.ip_forward=1"]
+    environment: {NAT_TYPE: "${NAT_A:-cone}", PEER_IP: 192.168.1.10, NETEM: "${NETEM:-}"}
+    networks:
+      wan: {ipv4_address: 10.100.0.10}
+      lana: {ipv4_address: 192.168.1.1}
+
+  natb:
+    container_name: natb
+    <<: *node
+    command: ["/nat.sh"]
+    sysctls: ["net.ipv4.ip_forward=1"]
+    environment: {NAT_TYPE: "${NAT_B:-cone}", PEER_IP: 192.168.2.10, NETEM: "${NETEM:-}"}
+    networks:
+      wan: {ipv4_address: 10.100.0.11}
+      lanb: {ipv4_address: 192.168.2.1}
+
+  peera:
+    container_name: peera
+    <<: *node
+    command: ["/peer.sh"]
+    environment: {GATEWAY: 192.168.1.1}
+    depends_on: [nata]
+    networks:
+      lana: {ipv4_address: 192.168.1.10}
+
+  peerb:
+    container_name: peerb
+    <<: *node
+    command: ["/peer.sh"]
+    environment: {GATEWAY: 192.168.2.1}
+    depends_on: [natb]
+    networks:
+      lanb: {ipv4_address: 192.168.2.10}
+
+networks:
+  wan:
+    ipam: {config: [{subnet: 10.100.0.0/24, gateway: 10.100.0.254}]}
+  lana:
+    ipam: {config: [{subnet: 192.168.1.0/24, gateway: 192.168.1.254}]}
+  lanb:
+    ipam: {config: [{subnet: 192.168.2.0/24, gateway: 192.168.2.254}]}
